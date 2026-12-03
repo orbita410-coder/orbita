@@ -1,1 +1,4 @@
-pip install flask flask-socketio eventlet
+Flask
+Flask-socketio
+eventlet
+gunicorn
