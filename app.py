@@ -404,6 +404,12 @@ def delete_comment(cid):
 # YENİ OYUN MODULU (15 OYUN) - KÖHNƏ OYUN KODLARININ YERİNƏ QOYULacaq
 # =====================================================================
 
+COMMON_STYLE = """
+<style>
+    body { background-color: #09090b; color: #f4f4f5; font-family: sans-serif; }
+</style>
+"""
+
 GAMES_CATALOG = [
     {"slug": "soz-ovcusu", "name": "Söz Ovçusu (WOW)", "icon": "🔤", "bg": "linear-gradient(135deg, #ea580c, #9a3412)", "desc": "Sözdə gizlənmiş hərfi tap və bal qazan."},
     {"slug": "zeka-yarisi", "name": "Zəka Yarışı", "icon": "🧠", "bg": "linear-gradient(135deg, #2563eb, #1e3a8a)", "desc": "25 saniyəlik vaxt bitmədən suala düzgün cavab ver."},
