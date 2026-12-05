@@ -11,13 +11,11 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "orbita_super_secret_key_2026")
 
 # NEON POSTGRESQL BAĞLANTISI
-# Render/Railway/Vercel mühitində DATABASE_URL dəyişəninə Neon linkini əlavə edin
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL",
-    "postgresql://neondb_owner:PAROLUNUZ@ep-xxx.aws.neon.tech/neondb?sslmode=require"
-)
+DATABASE_URL = os.environ.get("DATABASE_URL")
 
 def get_db():
+    if not DATABASE_URL:
+        raise Exception("DATABASE_URL mühit dəyişəni tapılmadı! Railway-də əlavə etdiyinizdən əmin olun.")
     conn = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
     return conn
 
@@ -37,15 +35,18 @@ def check_content_safety(text, user_id=None):
     for word in BANNED_KEYWORDS:
         if re.search(r'\b' + re.escape(word) + r'\b', lower_text) or word in lower_text:
             if user_id:
-                conn = get_db()
-                cur = conn.cursor()
-                cur.execute(
-                    "UPDATE users SET is_banned = TRUE, ban_reason = %s WHERE id = %s",
-                    (f"18+, təhqir, irqçilik və ya şantaj qaydalarının pozulması ({word})", user_id)
-                )
-                conn.commit()
-                cur.close()
-                conn.close()
+                try:
+                    conn = get_db()
+                    cur = conn.cursor()
+                    cur.execute(
+                        "UPDATE users SET is_banned = TRUE, ban_reason = %s WHERE id = %s",
+                        (f"18+, təhqir, irqçilik və ya şantaj qaydalarının pozulması ({word})", user_id)
+                    )
+                    conn.commit()
+                    cur.close()
+                    conn.close()
+                except Exception:
+                    pass
             return False
     return True
 
@@ -54,15 +55,18 @@ def login_required(f):
     def decorated(*args, **kwargs):
         if "user_id" not in session:
             return jsonify({"status": "error", "message": "Giriş tələb olunur"}), 401
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("SELECT is_banned, ban_reason FROM users WHERE id = %s", (session["user_id"],))
-        u = cur.fetchone()
-        cur.close()
-        conn.close()
-        if not u or u["is_banned"]:
-            session.clear()
-            return jsonify({"status": "banned", "message": f"Hesabınız bloklanıb! Səbəb: {u['ban_reason'] if u else 'Qayda pozuntusu'}"}), 403
+        try:
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("SELECT is_banned, ban_reason FROM users WHERE id = %s", (session["user_id"],))
+            u = cur.fetchone()
+            cur.close()
+            conn.close()
+            if not u or u["is_banned"]:
+                session.clear()
+                return jsonify({"status": "banned", "message": f"Hesabınız bloklanıb! Səbəb: {u['ban_reason'] if u else 'Qayda pozuntusu'}"}), 403
+        except Exception:
+            pass
         return f(*args, **kwargs)
     return decorated
 
@@ -71,7 +75,7 @@ def login_required(f):
 # ==========================================
 @app.route("/api/auth", methods=["POST"])
 def auth():
-    data = request.json
+    data = request.json or {}
     action = data.get("action")
     username = data.get("username", "").strip()
     password = data.get("password", "").strip()
@@ -177,7 +181,7 @@ def get_videos():
 @login_required
 def upload_video():
     uid = session["user_id"]
-    data = request.json
+    data = request.json or {}
     title = data.get("title", "").strip()
     video_data = data.get("video_data", "")
     allow_comments = bool(data.get("allow_comments", True))
@@ -186,7 +190,6 @@ def upload_video():
     if not title or not video_data:
         return jsonify({"status": "error", "message": "Başlıq və video mütləqdir!"})
 
-    # 18+ və təhlükəsizlik yoxlanışı
     if not check_content_safety(title, uid):
         session.clear()
         return jsonify({"status": "banned", "message": "18+, təhqir, irqçilik və ya şantaj məzmunu aşkarlandı! Hesabınız həmişəlik bloklandı."})
@@ -206,7 +209,7 @@ def upload_video():
 @login_required
 def video_action():
     uid = session["user_id"]
-    data = request.json
+    data = request.json or {}
     vid = data.get("video_id")
     action = data.get("action")
 
@@ -252,7 +255,7 @@ def video_action():
         if not check_content_safety(text, uid):
             conn.commit()
             session.clear()
-            return jsonify({"status": "banned", "message": "Qadağan olunmuş sözlər (18+/təhqir/irqçilik/şantaj) səbəbilə hesabınız bloklandı!"})
+            return jsonify({"status": "banned", "message": "Qadağan olunmuş sözlər səbəbilə hesabınız bloklandı!"})
         if text:
             cur.execute("INSERT INTO comments (user_id, video_id, content) VALUES (%s, %s, %s)", (uid, vid, text))
             if video["user_id"] != uid:
@@ -294,13 +297,13 @@ def delete_comment(cid):
     return jsonify({"status": "ok"})
 
 # ==========================================
-# OYUNLAR (WON +3 / -1) VƏ MAĞAZA (MAX 300 WON)
+# OYUNLAR VƏ MAĞAZA
 # ==========================================
 @app.route("/api/game_result", methods=["POST"])
 @login_required
 def game_result():
     uid = session["user_id"]
-    won_game = request.json.get("win", False)
+    won_game = (request.json or {}).get("win", False)
     change = 3 if won_game else -1
 
     conn = get_db()
@@ -316,7 +319,7 @@ def game_result():
 @login_required
 def buy_item():
     uid = session["user_id"]
-    data = request.json
+    data = request.json or {}
     item_name = data.get("name")
     price = int(data.get("price", 0))
 
@@ -363,7 +366,7 @@ def get_lives():
 @login_required
 def live_control():
     uid = session["user_id"]
-    data = request.json
+    data = request.json or {}
     action = data.get("action")
     conn = get_db()
     cur = conn.cursor()
@@ -413,7 +416,6 @@ def live_control():
         cur.execute("UPDATE live_streams SET likes_count = likes_count + 1 WHERE id = %s RETURNING likes_count, host_id", (lid,))
         row = cur.fetchone()
         if row and row["likes_count"] % 100 == 0:
-            # Hər 100 bəyəniyə canlı sahibinə 10 won verilir
             cur.execute("UPDATE users SET won = won + 10 WHERE id = %s", (row["host_id"],))
         conn.commit()
         cur.close()
@@ -444,7 +446,7 @@ def live_control():
             return jsonify({"status": "ok", "won": new_won, "sender": sender["username"], "gift": gift_name})
 
 # ==========================================
-# PROFİL, İZLƏMƏ, TARİXÇƏ, BİLDİRİŞLƏR, DM
+# PROFİL VƏ DİGƏR FUNKSİYALAR
 # ==========================================
 @app.route("/api/profile_data", methods=["GET"])
 @login_required
@@ -503,7 +505,7 @@ def profile_data():
 @login_required
 def update_profile():
     uid = session["user_id"]
-    data = request.json
+    data = request.json or {}
     username = data.get("username", "").strip()
     bio = data.get("bio", "").strip()
     avatar = data.get("avatar", "").strip()
@@ -530,7 +532,7 @@ def update_profile():
 @login_required
 def follow():
     uid = session["user_id"]
-    target_id = request.json.get("target_id")
+    target_id = (request.json or {}).get("target_id")
     if uid == target_id:
         return jsonify({"status": "error"})
     conn = get_db()
@@ -573,8 +575,9 @@ def get_notifications():
 @login_required
 def send_dm():
     uid = session["user_id"]
-    receiver_name = request.json.get("receiver_name", "").strip()
-    text = request.json.get("message", "").strip()
+    data = request.json or {}
+    receiver_name = data.get("receiver_name", "").strip()
+    text = data.get("message", "").strip()
 
     if not check_content_safety(text, uid):
         session.clear()
@@ -600,7 +603,7 @@ def send_dm():
     return jsonify({"status": "ok", "message": "Mesaj göndərildi!"})
 
 # ==========================================
-# FRONTEND (HTML + CSS + JS + 20 OYUN + CANLI)
+# HTML FRONTEND TEMPLATE
 # ==========================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -611,18 +614,11 @@ HTML_TEMPLATE = """
     <title>ORBITA - Sosial Media, Oyun və Canlı Yayım</title>
     <style>
         :root {
-            --bg: #0b0d17;
-            --card: #15192b;
-            --accent: #7b2cbf;
-            --accent2: #00f5d4;
-            --text: #ffffff;
-            --muted: #94a3b8;
-            --danger: #ef4444;
+            --bg: #0b0d17; --card: #15192b; --accent: #7b2cbf; --accent2: #00f5d4;
+            --text: #ffffff; --muted: #94a3b8; --danger: #ef4444;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; }
         body { background: var(--bg); color: var(--text); overflow-x: hidden; padding-bottom: 80px; }
-        
-        /* AUTH PANEL */
         #auth-screen {
             position: fixed; inset: 0; background: radial-gradient(circle at top, #240046, #0b0d17);
             display: flex; align-items: center; justify-content: center; z-index: 9999;
@@ -644,8 +640,6 @@ HTML_TEMPLATE = """
         .btn-sec { background: #334155; }
         .btn-danger { background: var(--danger); }
         .btn-cyan { background: linear-gradient(45deg, #00bbf9, #00f5d4); color: #000; }
-
-        /* TOP BAR */
         header {
             position: sticky; top: 0; background: rgba(11, 13, 23, 0.95); backdrop-filter: blur(10px);
             padding: 12px 20px; display: flex; justify-content: space-between; align-items: center;
@@ -653,8 +647,6 @@ HTML_TEMPLATE = """
         }
         .logo { font-size: 24px; font-weight: 900; color: var(--accent2); letter-spacing: 2px; }
         .won-badge { background: linear-gradient(45deg, #f59e0b, #fbbf24); color: #000; padding: 6px 14px; border-radius: 20px; font-weight: 800; }
-
-        /* BOTTOM NAV */
         nav {
             position: fixed; bottom: 0; left: 0; right: 0; background: #111526;
             display: flex; justify-content: space-around; padding: 10px 5px;
@@ -662,13 +654,8 @@ HTML_TEMPLATE = """
         }
         nav button { background: transparent; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 5px; }
         nav button.active { color: var(--accent2); }
-
-        /* PANELS */
         .panel { display: none; max-width: 700px; margin: 20px auto; padding: 0 15px; }
-        .panel.active { display: block; animation: fadeIn 0.3s; }
-        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
-
-        /* VIDEO CARD */
+        .panel.active { display: block; }
         .video-card { background: var(--card); border-radius: 16px; padding: 15px; margin-bottom: 20px; border: 1px solid #1e293b; }
         .v-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
         .v-user { display: flex; align-items: center; gap: 10px; }
@@ -676,8 +663,6 @@ HTML_TEMPLATE = """
         video { width: 100%; border-radius: 12px; max-height: 450px; background: #000; }
         .v-actions { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
         .v-actions button { flex: 1; font-size: 13px; padding: 8px; background: #1e293b; }
-
-        /* GAMES GRID */
         .games-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 12px; }
         .game-card { background: var(--card); padding: 15px; border-radius: 14px; text-align: center; border: 1px solid #334155; cursor: pointer; }
         .game-card:hover { border-color: var(--accent2); }
@@ -686,28 +671,18 @@ HTML_TEMPLATE = """
             flex-direction: column; align-items: center; justify-content: center; padding: 20px;
         }
         canvas#gameCanvas { background: #111827; border: 2px solid var(--accent2); border-radius: 12px; max-width: 100%; }
-
-        /* SHOP */
         .shop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 15px; }
         .shop-item { background: var(--card); padding: 15px; border-radius: 15px; text-align: center; border: 1px solid #3c096c; }
-
-        /* MODAL */
         .modal {
             position: fixed; inset: 0; background: rgba(0,0,0,0.85); display: none;
             align-items: center; justify-content: center; z-index: 3000; padding: 15px;
         }
         .modal-content { background: var(--card); padding: 25px; border-radius: 18px; width: 100%; max-width: 450px; max-height: 90vh; overflow-y: auto; }
-
-        /* LIVE ROOM */
-        #live-room {
-            position: fixed; inset: 0; background: #000; z-index: 4000; display: none; flex-direction: column;
-        }
+        #live-room { position: fixed; inset: 0; background: #000; z-index: 4000; display: none; flex-direction: column; }
         #live-video-el { width: 100%; height: 100%; object-fit: cover; }
         .live-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between; padding: 20px; pointer-events: none; }
         .live-overlay * { pointer-events: auto; }
         .live-chat { max-height: 180px; overflow-y: auto; background: rgba(0,0,0,0.45); padding: 10px; border-radius: 12px; margin-bottom: 10px; }
-
-        /* PROFILE */
         .profile-top { display: flex; justify-content: space-between; align-items: flex-start; background: var(--card); padding: 20px; border-radius: 16px; position: relative; }
         .hamburger { font-size: 26px; cursor: pointer; padding: 5px 10px; }
         .dropdown-menu {
@@ -718,7 +693,6 @@ HTML_TEMPLATE = """
 </head>
 <body>
 
-<!-- 1. QEYDİYYAT VƏ GİRİŞ PANELİ -->
 <div id="auth-screen">
     <div class="auth-box">
         <h1>🪐 ORBITA</h1>
@@ -730,17 +704,15 @@ HTML_TEMPLATE = """
             <button style="flex:1" class="btn-cyan" onclick="submitAuth('register')">Qeydiyyat</button>
         </div>
         <p id="auth-msg" style="color:var(--danger); margin-top:10px; font-size:13px;"></p>
-        <p style="color:#64748b; font-size:11px; margin-top:15px;">⚠️ 18+, təhqir, irqçilik və şantaj məzmunu qəti qadağandır və avtomatik bloklanır.</p>
+        <p style="color:#64748b; font-size:11px; margin-top:15px;">⚠️ 18+, təhqir, irqçilik və şantaj qəti qadağandır.</p>
     </div>
 </div>
 
-<!-- HEADER -->
 <header>
     <div class="logo">🪐 ORBITA</div>
     <div class="won-badge">💰 <span id="header-won">0</span> WON</div>
 </header>
 
-<!-- 2. VİDEO LENTİ PANELİ + AXTARIŞ -->
 <div id="panel-feed" class="panel active">
     <div style="display:flex; gap:8px; margin-bottom:15px;">
         <input type="text" id="search-input" placeholder="🔍 İstifadəçi adı və ya video axtar..." oninput="loadVideos()">
@@ -748,21 +720,18 @@ HTML_TEMPLATE = """
     <div id="video-feed-list"></div>
 </div>
 
-<!-- 3. 20 ƏDƏD OYUN PANELİ -->
 <div id="panel-games" class="panel">
     <h2 style="margin-bottom:5px;">🎮 Orbita Oyun Zalı (20 Oyun)</h2>
     <p style="color:var(--muted); font-size:13px; margin-bottom:15px;">Qalib gəl: <b>+3 WON</b> | Məğlub ol: <b>-1 WON</b></p>
     <div class="games-grid" id="games-list"></div>
 </div>
 
-<!-- 4. MAĞAZA PANELİ (MAX 300 WON) -->
 <div id="panel-shop" class="panel">
     <h2 style="margin-bottom:5px;">🛒 Orbita Mağazası</h2>
-    <p style="color:var(--muted); font-size:13px; margin-bottom:15px;">Qazandığınız Won-larla xüsusi əşyalar alın (Maksimum 300 Won)</p>
+    <p style="color:var(--muted); font-size:13px; margin-bottom:15px;">Maksimum 300 Won qiymətində əşyalar</p>
     <div class="shop-grid" id="shop-list"></div>
 </div>
 
-<!-- 5. VİDEO YÜKLƏ PANELİ -->
 <div id="panel-upload" class="panel">
     <div class="video-card">
         <h2>📤 Yeni Video Yüklə</h2>
@@ -772,7 +741,6 @@ HTML_TEMPLATE = """
     </div>
 </div>
 
-<!-- 6. CANLI YAYIMLAR PANELİ -->
 <div id="panel-live" class="panel">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
         <h2>📡 Canlı Yayımlar</h2>
@@ -781,7 +749,6 @@ HTML_TEMPLATE = """
     <div id="live-streams-list"></div>
 </div>
 
-<!-- 7. BİLDİRİŞLƏR VƏ ŞƏXSİ MESAJLAR PANELİ -->
 <div id="panel-notifs" class="panel">
     <h2>🔔 Bildirişlər və Şəxsi Mesajlar</h2>
     <div class="video-card" style="margin-top:10px;">
@@ -793,7 +760,6 @@ HTML_TEMPLATE = """
     <div id="notif-list"></div>
 </div>
 
-<!-- 8. PROFİL PANELİ -->
 <div id="panel-profile" class="panel">
     <div class="profile-top">
         <div style="display:flex; gap:15px; align-items:center;">
@@ -806,7 +772,6 @@ HTML_TEMPLATE = """
                 </div>
             </div>
         </div>
-        <!-- Sağ üst küncdə 3 düz xətt -->
         <div class="hamburger" onclick="toggleProfMenu()">☰</div>
         <div class="dropdown-menu" id="prof-dropdown">
             <button class="btn-sec" onclick="showHistoryModal('comments')">💬 Yorum Tarixçəsi</button>
@@ -815,22 +780,21 @@ HTML_TEMPLATE = """
     </div>
 
     <div style="display:flex; gap:8px; margin:12px 0;">
-        <button style="flex:1" class="btn-sec" onclick="openEditProfile()">✏️ Profili Redaktə Et</button>
-        <button class="btn-sec" onclick="logoutUser()">🚪 Çıxış</button>
-        <button class="btn-danger" onclick="deleteAccount()">🗑️ Hesabı Sil</button>
+        <button style="flex:1" class="btn-sec" onclick="openEditProfile()">✏️ Redaktə Et</button>
+        <button style="flex:1" class="btn-sec" onclick="logoutUser()">🚪 Çıxış</button>
+        <button style="flex:1" class="btn-danger" onclick="deleteAccount()">🗑️ Hesabı Sil</button>
     </div>
 
     <div style="display:flex; gap:10px; margin:15px 0;">
-        <button style="flex:1" onclick="switchProfTab('my')">🎬 Paylaşılan Videolar</button>
-        <button style="flex:1" class="btn-sec" onclick="switchProfTab('liked')">❤️ Bəyənilən Videolar</button>
+        <button style="flex:1" onclick="switchProfTab('my')">🎬 Videolarım</button>
+        <button style="flex:1" class="btn-sec" onclick="switchProfTab('liked')">❤️ Bəyəndiklərim</button>
     </div>
     <div id="prof-videos-grid"></div>
 </div>
 
-<!-- ALT MENYU -->
 <nav>
     <button class="active" onclick="switchPanel('feed', this)">🏠<span>Lent</span></button>
-    <button onclick="switchPanel('games', this)">🎮<span>Oyun (20)</span></button>
+    <button onclick="switchPanel('games', this)">🎮<span>Oyun</span></button>
     <button onclick="switchPanel('shop', this)">🛒<span>Mağaza</span></button>
     <button onclick="switchPanel('upload', this)">➕<span>Yüklə</span></button>
     <button onclick="switchPanel('live', this)">📡<span>Canlı</span></button>
@@ -838,16 +802,15 @@ HTML_TEMPLATE = """
     <button onclick="switchPanel('profile', this)">👤<span>Profil</span></button>
 </nav>
 
-<!-- VİDEO YÜKLƏMƏ İCAZƏLƏRİ MODALI -->
 <div id="upload-modal" class="modal">
     <div class="modal-content">
         <h3>⚙️ Video Ayarları</h3>
-        <input type="text" id="vid-title" placeholder="Videonun başlığını yazın...">
+        <input type="text" id="vid-title" placeholder="Başlıq yazın...">
         <label style="display:flex; align-items:center; gap:10px; margin:10px 0;">
-            <input type="checkbox" id="vid-allow-comments" checked style="width:auto;"> Şərh yazmağa icazə verilsin
+            <input type="checkbox" id="vid-allow-comments" checked style="width:auto;"> Şərhə icazə ver
         </label>
         <label style="display:flex; align-items:center; gap:10px; margin:10px 0;">
-            <input type="checkbox" id="vid-allow-download" checked style="width:auto;"> Videonu endirməyə icazə verilsin
+            <input type="checkbox" id="vid-allow-download" checked style="width:auto;"> Endirməyə icazə ver
         </label>
         <div style="display:flex; gap:10px; margin-top:15px;">
             <button style="flex:1" class="btn-cyan" onclick="confirmUploadVideo()">Paylaş</button>
@@ -856,7 +819,6 @@ HTML_TEMPLATE = """
     </div>
 </div>
 
-<!-- TAM EKRAN VİDEO MODALI -->
 <div id="full-video-modal" class="modal">
     <div class="modal-content" style="max-width:600px;">
         <video id="full-video-player" controls autoplay></video>
@@ -864,32 +826,29 @@ HTML_TEMPLATE = """
     </div>
 </div>
 
-<!-- ŞƏRHLƏR MODALI -->
 <div id="comments-modal" class="modal">
     <div class="modal-content">
         <h3>💬 Şərhlər</h3>
         <div id="comments-list" style="max-height:250px; overflow-y:auto; margin:10px 0;"></div>
         <div id="comment-input-area">
-            <input type="text" id="new-comment-text" placeholder="Şərhinizi yazın...">
+            <input type="text" id="new-comment-text" placeholder="Şərh yazın...">
             <button style="width:100%" onclick="postComment()">Göndər</button>
         </div>
         <button style="width:100%; margin-top:8px;" class="btn-sec" onclick="closeModal('comments-modal')">Bağla</button>
     </div>
 </div>
 
-<!-- PROFİL REDAKTƏ MODALI -->
 <div id="edit-prof-modal" class="modal">
     <div class="modal-content">
         <h3>✏️ Profili Yenilə</h3>
-        <input type="text" id="edit-username" placeholder="Yeni nik adı">
-        <input type="text" id="edit-avatar" placeholder="Profil şəkli linki (URL)">
-        <textarea id="edit-bio" placeholder="Bio məlumatınız..."></textarea>
+        <input type="text" id="edit-username" placeholder="Yeni nik">
+        <input type="text" id="edit-avatar" placeholder="Avatar URL">
+        <textarea id="edit-bio" placeholder="Bio..."></textarea>
         <button style="width:100%" class="btn-cyan" onclick="saveProfile()">Yadda Saxla</button>
         <button style="width:100%; margin-top:8px;" class="btn-sec" onclick="closeModal('edit-prof-modal')">Bağla</button>
     </div>
 </div>
 
-<!-- TARİXÇƏ MODALI -->
 <div id="history-modal" class="modal">
     <div class="modal-content">
         <h3 id="history-title">Tarixçə</h3>
@@ -898,17 +857,15 @@ HTML_TEMPLATE = """
     </div>
 </div>
 
-<!-- CANLI YAYIM BAŞLAT MODALI -->
 <div id="start-live-modal" class="modal">
     <div class="modal-content">
         <h3>🔴 Canlı Yayım Başlat</h3>
-        <input type="text" id="live-title-input" placeholder="Canlı yayımın mövzusu...">
-        <button style="width:100%" class="btn-danger" onclick="startLiveBroadcast()">Yayıma Başla (Kamera & Səs)</button>
+        <input type="text" id="live-title-input" placeholder="Yayım mövzusu...">
+        <button style="width:100%" class="btn-danger" onclick="startLiveBroadcast()">Yayıma Başla</button>
         <button style="width:100%; margin-top:8px;" class="btn-sec" onclick="closeModal('start-live-modal')">Ləğv et</button>
     </div>
 </div>
 
-<!-- CANLI YAYIM OTAĞI (TAM EKRAN) -->
 <div id="live-room" onclick="tapLiveLike()">
     <video id="live-video-el" autoplay playsinline></video>
     <div class="live-overlay">
@@ -918,15 +875,12 @@ HTML_TEMPLATE = """
             </div>
             <button class="btn-danger" onclick="event.stopPropagation(); leaveOrEndLive()">Çıx / Bitir</button>
         </div>
-
-        <!-- Yalnız Canlı Sahibi Üçün İdarəetmə -->
         <div id="host-controls" style="display:none; gap:8px; flex-wrap:wrap; background:rgba(0,0,0,0.6); padding:10px; border-radius:12px;" onclick="event.stopPropagation()">
-            <button class="btn-sec" onclick="hostTogglePause()">⏸️ Fasilə / Davam</button>
-            <button class="btn-sec" onclick="hostToggleComments()">💬 Yorumları Aç/Bağla</button>
+            <button class="btn-sec" onclick="hostTogglePause()">⏸️ Fasilə</button>
+            <button class="btn-sec" onclick="hostToggleComments()">💬 Yorumlar</button>
             <input type="text" id="block-user-input" placeholder="Bloklanacaq nik" style="width:130px; margin:0; padding:6px;">
             <button class="btn-danger" onclick="hostBlockUser()">🚫 Blokla</button>
         </div>
-
         <div onclick="event.stopPropagation()">
             <div class="live-chat" id="live-chat-box"></div>
             <div style="display:flex; gap:6px; margin-bottom:8px; overflow-x:auto;">
@@ -936,32 +890,25 @@ HTML_TEMPLATE = """
                 <button class="btn-cyan" onclick="sendLiveGift('👑 Tac', 500)">👑 500W</button>
             </div>
             <div style="display:flex; gap:8px;">
-                <input type="text" id="live-msg-input" placeholder="Canlıya yazın... (Ekrana toxunaraq bəyənin)">
+                <input type="text" id="live-msg-input" placeholder="Yaz...">
                 <button onclick="sendLiveMsg()">Göndər</button>
             </div>
         </div>
     </div>
 </div>
 
-<!-- TAM EKRAN OYUN ARENASI -->
 <div id="fullscreen-game">
     <div style="display:flex; justify-content:space-between; width:100%; max-width:500px; margin-bottom:10px;">
         <h3 id="active-game-title">Oyun</h3>
-        <button class="btn-danger" onclick="closeGame()">Oyundan Çıx</button>
+        <button class="btn-danger" onclick="closeGame()">Çıx</button>
     </div>
     <canvas id="gameCanvas" width="360" height="480"></canvas>
     <p id="game-instruction" style="margin-top:10px; color:var(--accent2); text-align:center;"></p>
 </div>
 
 <script>
-let currentUser = null;
-let selectedVideoBase64 = "";
-let activeCommentVideoId = null;
-let profDataCache = null;
+let currentUser = null, selectedVideoBase64 = "", activeCommentVideoId = null, profDataCache = null;
 
-// ==========================================
-// 1. AUTH FUNKSİYALARI
-// ==========================================
 async function submitAuth(action) {
     const username = document.getElementById("auth-user").value;
     const password = document.getElementById("auth-pass").value;
@@ -974,48 +921,32 @@ async function submitAuth(action) {
         currentUser = data.user;
         document.getElementById("auth-screen").style.display = "none";
         updateWonUI(currentUser.won);
-        loadVideos();
-        initGames();
-        initShop();
+        loadVideos(); initGames(); initShop();
     } else {
         document.getElementById("auth-msg").innerText = data.message;
     }
 }
-
-function updateWonUI(val) {
-    document.getElementById("header-won").innerText = val;
-}
-
+function updateWonUI(val) { document.getElementById("header-won").innerText = val; }
 function switchPanel(name, btn) {
     document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
     document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
     document.getElementById("panel-" + name).classList.add("active");
     if (btn) btn.classList.add("active");
-
     if (name === "feed") loadVideos();
     if (name === "live") loadLives();
     if (name === "notifs") loadNotifications();
     if (name === "profile") loadProfile();
 }
 
-// ==========================================
-// 2. VİDEO LENTİ, BƏYƏNMƏ, SAXLAMA, PAYLAŞMA
-// ==========================================
 async function loadVideos() {
     const q = document.getElementById("search-input").value;
     const res = await fetch(`/api/videos?q=${encodeURIComponent(q)}`);
     const data = await res.json();
     const container = document.getElementById("video-feed-list");
     container.innerHTML = "";
-
     data.videos.forEach(v => {
-        const followBtn = v.user_id !== currentUser.id
-            ? `<button class="btn-sec" style="padding:5px 10px; font-size:12px;" onclick="toggleFollow(${v.user_id})">${v.is_following ? '✓ İzlənilir' : '+ İzlə'}</button>`
-            : "";
-        const dlBtn = v.allow_download
-            ? `<a href="${v.video_data}" download="${v.title}.mp4" style="text-decoration:none; flex:1;"><button style="width:100%;">⬇️ Endir</button></a>`
-            : "";
-
+        const followBtn = v.user_id !== currentUser.id ? `<button class="btn-sec" style="padding:5px 10px; font-size:12px;" onclick="toggleFollow(${v.user_id})">${v.is_following ? '✓ İzlənilir' : '+ İzlə'}</button>` : "";
+        const dlBtn = v.allow_download ? `<a href="${v.video_data}" download="${v.title}.mp4" style="text-decoration:none; flex:1;"><button style="width:100%;">⬇️ Endir</button></a>` : "";
         container.innerHTML += `
             <div class="video-card">
                 <div class="v-header">
@@ -1037,29 +968,19 @@ async function loadVideos() {
         `;
     });
 }
-
 async function recordWatch(vid) {
-    await fetch("/api/video_action", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({video_id: vid, action: "watch"})
-    });
+    await fetch("/api/video_action", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({video_id: vid, action: "watch"}) });
 }
-
 async function videoAction(vid, action) {
-    const res = await fetch("/api/video_action", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({video_id: vid, action})
-    });
+    const res = await fetch("/api/video_action", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({video_id: vid, action}) });
     const data = await res.json();
     if (data.status === "banned") { alert(data.message); location.reload(); }
     loadVideos();
 }
-
 function shareVideo(title, user) {
     navigator.clipboard?.writeText(`Orbita-da @${user} adlı istifadəçinin "${title}" videosuna bax!`);
-    alert("Video linki kopyalandı! Digər istifadəçilərlə paylaşa bilərsiniz.");
+    alert("Link kopyalandı!");
 }
-
 async function openComments(vid, allowed) {
     activeCommentVideoId = vid;
     document.getElementById("comments-modal").style.display = "flex";
@@ -1067,28 +988,19 @@ async function openComments(vid, allowed) {
     const res = await fetch(`/api/comments/${vid}`);
     const data = await res.json();
     const list = document.getElementById("comments-list");
-    list.innerHTML = data.comments.length ? "" : "<p style='color:gray'>Hələ şərh yoxdur.</p>";
-    data.comments.forEach(c => {
-        list.innerHTML += `<div style="padding:8px; border-bottom:1px solid #1e293b;"><b>@${c.username}:</b> ${c.content}</div>`;
-    });
+    list.innerHTML = data.comments.length ? "" : "<p style='color:gray'>Şərh yoxdur.</p>";
+    data.comments.forEach(c => { list.innerHTML += `<div style="padding:8px; border-bottom:1px solid #1e293b;"><b>@${c.username}:</b> ${c.content}</div>`; });
 }
-
 async function postComment() {
     const text = document.getElementById("new-comment-text").value;
     if (!text) return;
-    const res = await fetch("/api/video_action", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({video_id: activeCommentVideoId, action: "comment", text})
-    });
+    const res = await fetch("/api/video_action", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({video_id: activeCommentVideoId, action: "comment", text}) });
     const data = await res.json();
     if (data.status === "banned") { alert(data.message); location.reload(); return; }
     document.getElementById("new-comment-text").value = "";
     openComments(activeCommentVideoId, true);
 }
 
-// ==========================================
-// 3. 20 ƏDƏD TAM EKRAN OYUN (+3 WON / -1 WON)
-// ==========================================
 const GAMES_LIST = [
     "1. Meteor Qaçışı", "2. Kosmik Atıcı", "3. Neon Pong", "4. Qızıl Ovçusu",
     "5. Lazer Labirint", "6. Orbit Topu", "7. Sürət Testi", "8. Riyaziyyat Dueli",
@@ -1096,9 +1008,7 @@ const GAMES_LIST = [
     "13. Kiber Tullanış", "14. Rəng Tapmacası", "15. Planet Müdafiəsi", "16. Tank Döyüşü",
     "17. Ulduz Toplama", "18. Səma Yarışı", "19. Dəqiq Hədəf", "20. Orbita Boss"
 ];
-
 let gameInterval = null;
-
 function initGames() {
     const grid = document.getElementById("games-list");
     grid.innerHTML = "";
@@ -1107,96 +1017,53 @@ function initGames() {
             <div class="game-card" onclick="launchGame(${idx}, '${g}')">
                 <div style="font-size:30px; margin-bottom:8px;">🕹️</div>
                 <b>${g}</b>
-                <p style="font-size:11px; color:var(--accent2); margin-top:5px;">Tam Ekran Oyna</p>
+                <p style="font-size:11px; color:var(--accent2); margin-top:5px;">Oyna</p>
             </div>
         `;
     });
 }
-
 function launchGame(idx, title) {
     document.getElementById("fullscreen-game").style.display = "flex";
     document.getElementById("active-game-title").innerText = title;
     const canvas = document.getElementById("gameCanvas");
     const ctx = canvas.getContext("2d");
     clearInterval(gameInterval);
-
-    // İnteraktiv tam ekran Arcade mühərriki (Hər oyun üçün unikal sürət və hədəf)
     let playerX = 150, score = 0, targetScore = 5 + (idx % 5);
-    let enemyX = Math.random() * 320, enemyY = 0;
-    let speed = 4 + (idx % 6);
-    document.getElementById("game-instruction").innerText = `Ekrana toxun/kliklə hərəkət et! Hədəf: ${targetScore} xal topla (+3 WON)`;
+    let enemyX = Math.random() * 320, enemyY = 0, speed = 4 + (idx % 6);
+    document.getElementById("game-instruction").innerText = `Hədəf: ${targetScore} xal (+3 WON)`;
 
-    canvas.onmousemove = (e) => {
-        const rect = canvas.getBoundingClientRect();
-        playerX = e.clientX - rect.left - 25;
-    };
-    canvas.ontouchmove = (e) => {
-        const rect = canvas.getBoundingClientRect();
-        playerX = e.touches[0].clientX - rect.left - 25;
-    };
+    canvas.onmousemove = (e) => { playerX = e.clientX - canvas.getBoundingClientRect().left - 25; };
+    canvas.ontouchmove = (e) => { playerX = e.touches[0].clientX - canvas.getBoundingClientRect().left - 25; };
 
     gameInterval = setInterval(async () => {
-        ctx.fillStyle = "#0b0d17";
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        // Oyunçu
-        ctx.fillStyle = "#00f5d4";
-        ctx.fillRect(playerX, 430, 50, 20);
-
-        // Hədəf / Maneə
+        ctx.fillStyle = "#0b0d17"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#00f5d4"; ctx.fillRect(playerX, 430, 50, 20);
         enemyY += speed;
         ctx.fillStyle = idx % 2 === 0 ? "#fbbf24" : "#f43f5e";
-        ctx.beginPath();
-        ctx.arc(enemyX, enemyY, 15, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.beginPath(); ctx.arc(enemyX, enemyY, 15, 0, Math.PI * 2); ctx.fill();
 
-        // Toqquşma yoxlanışı
         if (enemyY > 420 && enemyY < 455 && enemyX > playerX - 15 && enemyX < playerX + 65) {
-            score++;
-            enemyY = 0;
-            enemyX = Math.random() * 330;
-            if (score >= targetScore) {
-                clearInterval(gameInterval);
-                await finishGame(true);
-            }
-        } else if (enemyY > 480) {
-            clearInterval(gameInterval);
-            await finishGame(false);
-        }
-
-        ctx.fillStyle = "#fff";
-        ctx.font = "18px sans-serif";
+            score++; enemyY = 0; enemyX = Math.random() * 330;
+            if (score >= targetScore) { clearInterval(gameInterval); await finishGame(true); }
+        } else if (enemyY > 480) { clearInterval(gameInterval); await finishGame(false); }
+        ctx.fillStyle = "#fff"; ctx.font = "18px sans-serif";
         ctx.fillText(`Xal: ${score} / ${targetScore}`, 15, 30);
     }, 30);
 }
-
 async function finishGame(win) {
-    const res = await fetch("/api/game_result", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({win})
-    });
+    const res = await fetch("/api/game_result", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({win}) });
     const data = await res.json();
     updateWonUI(data.won);
-    alert(win ? "🎉 TƏBRİKLƏR! Oyunu uddunuz və +3 WON qazandınız!" : "💥 Uduzdunuz! Balansınızdan -1 WON çıxıldı.");
+    alert(win ? "🎉 Qalib gəldiniz! +3 WON" : "💥 Uduzdunuz! -1 WON");
     closeGame();
 }
+function closeGame() { clearInterval(gameInterval); document.getElementById("fullscreen-game").style.display = "none"; }
 
-function closeGame() {
-    clearInterval(gameInterval);
-    document.getElementById("fullscreen-game").style.display = "none";
-}
-
-// ==========================================
-// 4. MAĞAZA (MAX 300 WON)
-// ==========================================
 const SHOP_ITEMS = [
-    {name: "⚡ Neon Profil Çərçivəsi", price: 50},
-    {name: "👑 VIP Qızıl Nişan", price: 120},
-    {name: "🚀 Kosmik Raket Paketi", price: 180},
-    {name: "🐉 Əjdaha Avatarı", price: 240},
-    {name: "🌌 Qalaktika Kralı Titulu", price: 300}
+    {name: "⚡ Neon Çərçivə", price: 50}, {name: "👑 VIP Nişan", price: 120},
+    {name: "🚀 Raket Paketi", price: 180}, {name: "🐉 Əjdaha Avatar", price: 240},
+    {name: "🌌 Qalaktika Kralı", price: 300}
 ];
-
 function initShop() {
     const grid = document.getElementById("shop-list");
     grid.innerHTML = "";
@@ -1205,28 +1072,21 @@ function initShop() {
             <div class="shop-item">
                 <h4>${item.name}</h4>
                 <p style="color:#fbbf24; font-weight:bold; margin:10px 0;">${item.price} WON</p>
-                <button class="btn-cyan" onclick="buyShopItem('${item.name}', ${item.price})">Satın Al</button>
+                <button class="btn-cyan" onclick="buyShopItem('${item.name}', ${item.price})">Al</button>
             </div>
         `;
     });
 }
-
 async function buyShopItem(name, price) {
-    const res = await fetch("/api/buy_item", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({name, price})
-    });
+    const res = await fetch("/api/buy_item", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, price}) });
     const data = await res.json();
     alert(data.message);
     if (data.status === "ok") updateWonUI(data.won);
 }
 
-// ==========================================
-// 5. VİDEO YÜKLƏMƏ PANELİ VƏ İCAZƏLƏR
-// ==========================================
 function openUploadSettings() {
     const fileInput = document.getElementById("video-file-input");
-    if (!fileInput.files.length) return alert("Zəhmət olmasa qalereyadan video seçin!");
+    if (!fileInput.files.length) return alert("Video seçin!");
     const reader = new FileReader();
     reader.onload = function(e) {
         selectedVideoBase64 = e.target.result;
@@ -1234,12 +1094,10 @@ function openUploadSettings() {
     };
     reader.readAsDataURL(fileInput.files[0]);
 }
-
 async function confirmUploadVideo() {
     const title = document.getElementById("vid-title").value;
     const allow_comments = document.getElementById("vid-allow-comments").checked;
     const allow_download = document.getElementById("vid-allow-download").checked;
-
     const res = await fetch("/api/upload_video", {
         method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify({title, video_data: selectedVideoBase64, allow_comments, allow_download})
@@ -1247,26 +1105,15 @@ async function confirmUploadVideo() {
     const data = await res.json();
     if (data.status === "banned") { alert(data.message); location.reload(); return; }
     alert(data.message);
-    if (data.status === "ok") {
-        closeModal("upload-modal");
-        switchPanel("feed");
-    }
+    if (data.status === "ok") { closeModal("upload-modal"); switchPanel("feed"); }
 }
 
-// ==========================================
-// 6. CANLI YAYIM SİSTEMİ
-// ==========================================
-let activeLiveId = null;
-let isLiveHost = false;
-let localMediaStream = null;
-let blockedUsersInLive = new Set();
-let liveCommentsAllowed = true;
-
+let activeLiveId = null, isLiveHost = false, localMediaStream = null, blockedUsersInLive = new Set(), liveCommentsAllowed = true;
 async function loadLives() {
     const res = await fetch("/api/lives");
     const data = await res.json();
     const list = document.getElementById("live-streams-list");
-    list.innerHTML = data.lives.length ? "" : "<p style='color:var(--muted)'>Hazırda aktiv canlı yayım yoxdur.</p>";
+    list.innerHTML = data.lives.length ? "" : "<p style='color:var(--muted)'>Aktiv canlı yoxdur.</p>";
     data.lives.forEach(l => {
         list.innerHTML += `
             <div class="video-card" style="cursor:pointer; border-color:#ef4444;" onclick="joinLive(${l.id}, '${l.title}', ${l.likes_count})">
@@ -1274,174 +1121,102 @@ async function loadLives() {
                     <b>🔴 ${l.title} (@${l.username})</b>
                     <span>❤️ ${l.likes_count}</span>
                 </div>
-                <small style="color:var(--accent2)">İzləmək üçün toxunun →</small>
             </div>
         `;
     });
 }
-
-function openStartLiveModal() {
-    document.getElementById("start-live-modal").style.display = "flex";
-}
-
+function openStartLiveModal() { document.getElementById("start-live-modal").style.display = "flex"; }
 async function startLiveBroadcast() {
-    const title = document.getElementById("live-title-input").value || "Orbita Canlı";
-    const res = await fetch("/api/live_control", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({action: "start", title})
-    });
+    const title = document.getElementById("live-title-input").value || "Canlı Yayım";
+    const res = await fetch("/api/live_control", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "start", title}) });
     const data = await res.json();
     if (data.status === "banned") { alert(data.message); location.reload(); return; }
-
-    activeLiveId = data.live_id;
-    isLiveHost = true;
+    activeLiveId = data.live_id; isLiveHost = true;
     closeModal("start-live-modal");
     document.getElementById("live-room").style.display = "flex";
     document.getElementById("host-controls").style.display = "flex";
     document.getElementById("live-room-title").innerText = title;
-
     try {
         localMediaStream = await navigator.mediaDevices.getUserMedia({video: true, audio: true});
         document.getElementById("live-video-el").srcObject = localMediaStream;
-    } catch (e) {
-        alert("Kamera və ya mikrofon icazəsi verilmədi, lakin canlı otaq aktivdir.");
-    }
+    } catch(e) {}
 }
-
 function joinLive(lid, title, likes) {
-    activeLiveId = lid;
-    isLiveHost = false;
+    activeLiveId = lid; isLiveHost = false;
     document.getElementById("live-room").style.display = "flex";
     document.getElementById("host-controls").style.display = "none";
     document.getElementById("live-room-title").innerText = title;
     document.getElementById("live-likes-count").innerText = likes;
 }
-
 async function tapLiveLike() {
     if (!activeLiveId) return;
-    const res = await fetch("/api/live_control", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({action: "like_tap", live_id: activeLiveId})
-    });
+    const res = await fetch("/api/live_control", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "like_tap", live_id: activeLiveId}) });
     const data = await res.json();
     document.getElementById("live-likes-count").innerText = data.likes_count;
 }
-
 async function sendLiveGift(gift_name, price) {
-    const res = await fetch("/api/live_control", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({action: "gift", live_id: activeLiveId, gift_name, price})
-    });
+    const res = await fetch("/api/live_control", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "gift", live_id: activeLiveId, gift_name, price}) });
     const data = await res.json();
     if (data.status === "ok") {
         updateWonUI(data.won);
-        appendLiveChat(`🎁 <b>${data.sender}</b> canlı sahibinə <b>${data.gift}</b> göndərdi!`);
-    } else {
-        alert(data.message);
-    }
+        appendLiveChat(`🎁 <b>${data.sender}</b> ${data.gift} göndərdi!`);
+    } else { alert(data.message); }
 }
-
 function sendLiveMsg() {
-    if (!liveCommentsAllowed) return alert("Canlı sahibi şərhləri bağlayıb!");
-    if (blockedUsersInLive.has(currentUser.username)) return alert("Siz bu canlıda bloklanmısınız!");
+    if (!liveCommentsAllowed) return alert("Şərhlər bağlıdır!");
+    if (blockedUsersInLive.has(currentUser.username)) return alert("Bloklanmısınız!");
     const txt = document.getElementById("live-msg-input").value;
     if (!txt) return;
     appendLiveChat(`<b>@${currentUser.username}:</b> ${txt}`);
     document.getElementById("live-msg-input").value = "";
 }
-
 function appendLiveChat(html) {
     const box = document.getElementById("live-chat-box");
     box.innerHTML += `<div style="margin-bottom:4px; font-size:13px;">${html}</div>`;
     box.scrollTop = box.scrollHeight;
 }
-
 async function hostTogglePause() {
-    const res = await fetch("/api/live_control", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({action: "toggle_pause", live_id: activeLiveId})
-    });
+    const res = await fetch("/api/live_control", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "toggle_pause", live_id: activeLiveId}) });
     const data = await res.json();
-    if (localMediaStream) {
-        localMediaStream.getTracks().forEach(t => t.enabled = !data.is_paused);
-    }
-    appendLiveChat(data.is_paused ? "⏸️ <i>Yayım fasiləyə alındı...</i>" : "▶️ <i>Yayım davam edir!</i>");
+    if (localMediaStream) localMediaStream.getTracks().forEach(t => t.enabled = !data.is_paused);
 }
-
 async function hostToggleComments() {
-    const res = await fetch("/api/live_control", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({action: "toggle_comments", live_id: activeLiveId})
-    });
+    const res = await fetch("/api/live_control", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "toggle_comments", live_id: activeLiveId}) });
     const data = await res.json();
     liveCommentsAllowed = data.comments_enabled;
-    alert(liveCommentsAllowed ? "Yorumlar açıldı" : "Yorumlar bağlandı");
 }
-
 function hostBlockUser() {
     const u = document.getElementById("block-user-input").value.trim();
-    if (u) {
-        blockedUsersInLive.add(u);
-        appendLiveChat(`🚫 <i>@${u} canlı sahibi tərəfindən bloklandı.</i>`);
-        document.getElementById("block-user-input").value = "";
-    }
+    if (u) { blockedUsersInLive.add(u); appendLiveChat(`🚫 @${u} bloklandı.`); document.getElementById("block-user-input").value = ""; }
 }
-
 async function leaveOrEndLive() {
     if (isLiveHost) {
-        await fetch("/api/live_control", {
-            method: "POST", headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({action: "end", live_id: activeLiveId})
-        });
+        await fetch("/api/live_control", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "end", live_id: activeLiveId}) });
         if (localMediaStream) localMediaStream.getTracks().forEach(t => t.stop());
     }
     document.getElementById("live-room").style.display = "none";
     loadLives();
 }
 
-// ==========================================
-// 7. BİLDİRİŞLƏR VƏ ŞƏXSİ MESAJLAR
-// ==========================================
 async function loadNotifications() {
     const res = await fetch("/api/notifications");
     const data = await res.json();
     const list = document.getElementById("notif-list");
     list.innerHTML = "";
     data.notifications.forEach(n => {
-        list.innerHTML += `
-            <div class="video-card" style="cursor:pointer; padding:12px;" onclick="handleNotifClick('${n.target_type}', '${n.sender_name}')">
-                <p>${n.message}</p>
-                <small style="color:var(--accent2)">Cavab vermək / Baxmaq üçün toxunun →</small>
-            </div>
-        `;
+        list.innerHTML += `<div class="video-card" style="padding:12px;" onclick="switchPanel('feed')"><p>${n.message}</p></div>`;
     });
 }
-
-function handleNotifClick(type, sender) {
-    if (type === "dm") {
-        document.getElementById("dm-target").value = sender;
-        document.getElementById("dm-text").focus();
-    } else {
-        switchPanel("feed");
-    }
-}
-
 async function sendDM() {
     const receiver_name = document.getElementById("dm-target").value;
     const message = document.getElementById("dm-text").value;
-    const res = await fetch("/api/send_dm", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({receiver_name, message})
-    });
+    const res = await fetch("/api/send_dm", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({receiver_name, message}) });
     const data = await res.json();
     if (data.status === "banned") { alert(data.message); location.reload(); return; }
     alert(data.message);
     document.getElementById("dm-text").value = "";
 }
 
-// ==========================================
-// 8. PROFİL, TARİXÇƏ, REDAKTƏ
-// ==========================================
 async function loadProfile() {
     const res = await fetch("/api/profile_data");
     const data = await res.json();
@@ -1454,116 +1229,73 @@ async function loadProfile() {
     updateWonUI(data.user.won);
     switchProfTab("my");
 }
-
 function switchProfTab(tab) {
     if (!profDataCache) return;
     const grid = document.getElementById("prof-videos-grid");
     const vids = tab === "my" ? profDataCache.my_videos : profDataCache.liked_videos;
-    grid.innerHTML = vids.length ? "" : "<p style='color:var(--muted)'>Video tapılmadı.</p>";
+    grid.innerHTML = vids.length ? "" : "<p style='color:var(--muted)'>Video yoxdur.</p>";
     vids.forEach(v => {
-        grid.innerHTML += `
-            <div class="video-card" style="cursor:pointer;" onclick="openFullVideo('${v.video_data}')">
-                <b>🎬 ${v.title}</b>
-                <p style="font-size:12px; color:var(--accent2)">Tam ekranda izləmək üçün toxunun</p>
-            </div>
-        `;
+        grid.innerHTML += `<div class="video-card" style="cursor:pointer;" onclick="openFullVideo('${v.video_data}')"><b>🎬 ${v.title}</b></div>`;
     });
 }
-
 function openFullVideo(src) {
     document.getElementById("full-video-player").src = src;
     document.getElementById("full-video-modal").style.display = "flex";
 }
-
 function closeFullVideo() {
     document.getElementById("full-video-player").pause();
     closeModal("full-video-modal");
 }
-
 function toggleProfMenu() {
     const m = document.getElementById("prof-dropdown");
     m.style.display = m.style.display === "flex" ? "none" : "flex";
 }
-
 function showHistoryModal(type) {
     toggleProfMenu();
     document.getElementById("history-modal").style.display = "flex";
     const box = document.getElementById("history-content");
     box.innerHTML = "";
-
     if (type === "comments") {
         document.getElementById("history-title").innerText = "💬 Yorum Tarixçəsi";
         profDataCache.comment_history.forEach(c => {
-            box.innerHTML += `
-                <div style="padding:8px; border-bottom:1px solid #334155; display:flex; justify-content:space-between; align-items:center;">
-                    <div><small style="color:var(--accent2)">Video: ${c.video_title}</small><br>${c.content}</div>
-                    <button class="btn-danger" style="padding:4px 8px; font-size:11px;" onclick="deleteMyComment(${c.id})">Sil</button>
-                </div>
-            `;
+            box.innerHTML += `<div style="padding:8px; border-bottom:1px solid #334155; display:flex; justify-content:space-between;"><div><b>${c.video_title}</b>: ${c.content}</div><button class="btn-danger" style="padding:4px;" onclick="deleteMyComment(${c.id})">Sil</button></div>`;
         });
     } else {
         document.getElementById("history-title").innerText = "👁️ Baxış Tarixçəsi";
         profDataCache.watch_history.forEach(w => {
-            box.innerHTML += `
-                <div style="padding:8px; border-bottom:1px solid #334155;">
-                    <b>${w.title}</b> (@${w.username})<br>
-                    <small style="color:var(--muted)">Tarix: ${new Date(w.watched_at).toLocaleString()}</small>
-                </div>
-            `;
+            box.innerHTML += `<div style="padding:8px; border-bottom:1px solid #334155;"><b>${w.title}</b><br><small>${new Date(w.watched_at).toLocaleString()}</small></div>`;
         });
     }
 }
-
 async function deleteMyComment(cid) {
     await fetch(`/api/delete_comment/${cid}`, {method: "POST"});
-    await loadProfile();
-    showHistoryModal("comments");
+    loadProfile(); showHistoryModal("comments");
 }
-
 function openEditProfile() {
     document.getElementById("edit-username").value = profDataCache.user.username;
     document.getElementById("edit-avatar").value = profDataCache.user.avatar;
     document.getElementById("edit-bio").value = profDataCache.user.bio;
     document.getElementById("edit-prof-modal").style.display = "flex";
 }
-
 async function saveProfile() {
     const username = document.getElementById("edit-username").value;
     const avatar = document.getElementById("edit-avatar").value;
     const bio = document.getElementById("edit-bio").value;
-    const res = await fetch("/api/update_profile", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({username, avatar, bio})
-    });
+    const res = await fetch("/api/update_profile", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({username, avatar, bio}) });
     const data = await res.json();
     if (data.status === "banned") { alert(data.message); location.reload(); return; }
     if (data.status === "ok") { closeModal("edit-prof-modal"); loadProfile(); }
     else alert(data.message);
 }
-
 async function toggleFollow(target_id) {
-    await fetch("/api/follow", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({target_id})
-    });
+    await fetch("/api/follow", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({target_id}) });
     loadVideos();
 }
-
-async function logoutUser() {
-    await fetch("/api/logout", {method: "POST"});
-    location.reload();
-}
-
+async function logoutUser() { await fetch("/api/logout", {method: "POST"}); location.reload(); }
 async function deleteAccount() {
-    if (confirm("Hesabınızı 1 dəfəlik silmək istədiyinizə əminsiniz? Bütün məlumatlar silinəcək!")) {
-        await fetch("/api/delete_account", {method: "POST"});
-        location.reload();
-    }
+    if (confirm("Hesab silinsin?")) { await fetch("/api/delete_account", {method: "POST"}); location.reload(); }
 }
-
-function closeModal(id) {
-    document.getElementById(id).style.display = "none";
-}
+function closeModal(id) { document.getElementById(id).style.display = "none"; }
 </script>
 </body>
 </html>
