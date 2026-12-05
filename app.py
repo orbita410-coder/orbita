@@ -19,6 +19,101 @@ def get_db():
     conn = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
     return conn
 
+def init_db():
+    if not DATABASE_URL:
+        return
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id SERIAL PRIMARY KEY,
+                username VARCHAR(100) UNIQUE NOT NULL,
+                password TEXT NOT NULL,
+                avatar TEXT,
+                bio TEXT DEFAULT 'Orbita istifadəçisi',
+                won INTEGER DEFAULT 50,
+                is_banned BOOLEAN DEFAULT FALSE,
+                ban_reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS videos (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                video_data TEXT NOT NULL,
+                likes_count INTEGER DEFAULT 0,
+                allow_comments BOOLEAN DEFAULT TRUE,
+                allow_download BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS video_interactions (
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                video_id INTEGER REFERENCES videos(id) ON DELETE CASCADE,
+                is_liked BOOLEAN DEFAULT FALSE,
+                is_saved BOOLEAN DEFAULT FALSE,
+                PRIMARY KEY (user_id, video_id)
+            );
+            CREATE TABLE IF NOT EXISTS comments (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                video_id INTEGER REFERENCES videos(id) ON DELETE CASCADE,
+                content TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS follows (
+                follower_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                following_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                PRIMARY KEY (follower_id, following_id)
+            );
+            CREATE TABLE IF NOT EXISTS watch_history (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                video_id INTEGER REFERENCES videos(id) ON DELETE CASCADE,
+                watched_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS notifications (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                sender_name TEXT,
+                message TEXT,
+                target_type TEXT,
+                target_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS direct_messages (
+                id SERIAL PRIMARY KEY,
+                sender_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                receiver_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                message TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS user_inventory (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                item_name TEXT NOT NULL,
+                purchased_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS live_streams (
+                id SERIAL PRIMARY KEY,
+                host_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                is_active BOOLEAN DEFAULT TRUE,
+                is_paused BOOLEAN DEFAULT FALSE,
+                comments_enabled BOOLEAN DEFAULT TRUE,
+                likes_count INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print("DB Init Xətası:", e)
+
+# Tətbiq işə düşərkən cədvəlləri yarat
+init_db()
+
 # ==========================================
 # 18+ VƏ TƏHLÜKƏSİZLİK MODERASİYA SİSTEMİ
 # ==========================================
@@ -75,56 +170,61 @@ def login_required(f):
 # ==========================================
 @app.route("/api/auth", methods=["POST"])
 def auth():
-    data = request.json or {}
-    action = data.get("action")
-    username = data.get("username", "").strip()
-    password = data.get("password", "").strip()
+    try:
+        data = request.json or {}
+        action = data.get("action")
+        username = data.get("username", "").strip()
+        password = data.get("password", "").strip()
 
-    if not username or not password:
-        return jsonify({"status": "error", "message": "Nik adı və parol boş ola bilməz!"})
+        if not username or not password:
+            return jsonify({"status": "error", "message": "Nik adı və parol boş ola bilməz!"})
 
-    if not check_content_safety(username):
-        return jsonify({"status": "error", "message": "Bu nik adı təhlükəsizlik qaydalarına ziddir!"})
+        if not check_content_safety(username):
+            return jsonify({"status": "error", "message": "Bu nik adı təhlükəsizlik qaydalarına ziddir!"})
 
-    conn = get_db()
-    cur = conn.cursor()
+        init_db()
+        conn = get_db()
+        cur = conn.cursor()
 
-    if action == "register":
-        cur.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(%s)", (username,))
-        if cur.fetchone():
+        if action == "register":
+            cur.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(%s)", (username,))
+            if cur.fetchone():
+                cur.close()
+                conn.close()
+                return jsonify({"status": "error", "message": "Bu nik adı artıq istifadə olunub! Başqa ad seçin."})
+
+            hashed_pw = generate_password_hash(password)
+            avatar = f"https://api.dicebear.com/7.x/bottts/svg?seed={username}"
+            cur.execute(
+                "INSERT INTO users (username, password, avatar, won) VALUES (%s, %s, %s, 50) RETURNING id, username, won, avatar, bio",
+                (username, hashed_pw, avatar)
+            )
+            user = cur.fetchone()
+            conn.commit()
+            session["user_id"] = user["id"]
             cur.close()
             conn.close()
-            return jsonify({"status": "error", "message": "Bu nik adı artıq istifadə olunub! Hər addan yalnız 1 dəfə istifadə etmək olar."})
+            return jsonify({"status": "ok", "user": user})
 
-        hashed_pw = generate_password_hash(password)
-        avatar = f"https://api.dicebear.com/7.x/bottts/svg?seed={username}"
-        cur.execute(
-            "INSERT INTO users (username, password, avatar, won) VALUES (%s, %s, %s, 50) RETURNING id, username, won, avatar, bio",
-            (username, hashed_pw, avatar)
-        )
-        user = cur.fetchone()
-        conn.commit()
-        session["user_id"] = user["id"]
-        cur.close()
-        conn.close()
-        return jsonify({"status": "ok", "user": user})
+        elif action == "login":
+            cur.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(%s)", (username,))
+            user = cur.fetchone()
+            cur.close()
+            conn.close()
 
-    elif action == "login":
-        cur.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(%s)", (username,))
-        user = cur.fetchone()
-        cur.close()
-        conn.close()
+            if not user or not check_password_hash(user["password"], password):
+                return jsonify({"status": "error", "message": "Nik adı və ya parol yanlışdır!"})
+            if user["is_banned"]:
+                return jsonify({"status": "error", "message": f"HESABINIZ BLOKLANIB! Səbəb: {user['ban_reason']}"})
 
-        if not user or not check_password_hash(user["password"], password):
-            return jsonify({"status": "error", "message": "Nik adı və ya parol yanlışdır!"})
-        if user["is_banned"]:
-            return jsonify({"status": "error", "message": f"HESABINIZ BLOKLANIB! Səbəb: {user['ban_reason']}"})
-
-        session["user_id"] = user["id"]
-        return jsonify({"status": "ok", "user": {
-            "id": user["id"], "username": user["username"], "won": user["won"],
-            "avatar": user["avatar"], "bio": user["bio"]
-        }})
+            session["user_id"] = user["id"]
+            return jsonify({"status": "ok", "user": {
+                "id": user["id"], "username": user["username"], "won": user["won"],
+                "avatar": user["avatar"], "bio": user["bio"]
+            }})
+        return jsonify({"status": "error", "message": "Yanlış sorğu!"})
+    except Exception as e:
+        return jsonify({"status": "error", "message": f"Sistem xətası: {str(e)}"})
 
 @app.route("/api/logout", methods=["POST"])
 def logout():
@@ -652,7 +752,7 @@ HTML_TEMPLATE = """
             display: flex; justify-content: space-around; padding: 10px 5px;
             border-top: 1px solid #1e293b; z-index: 100;
         }
-        nav button { background: transparent; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 5px; }
+        nav button { background: transparent; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 5px; color: var(--muted); }
         nav button.active { color: var(--accent2); }
         .panel { display: none; max-width: 700px; margin: 20px auto; padding: 0 15px; }
         .panel.active { display: block; }
@@ -703,7 +803,7 @@ HTML_TEMPLATE = """
             <button style="flex:1" onclick="submitAuth('login')">Daxil Ol</button>
             <button style="flex:1" class="btn-cyan" onclick="submitAuth('register')">Qeydiyyat</button>
         </div>
-        <p id="auth-msg" style="color:var(--danger); margin-top:10px; font-size:13px;"></p>
+        <p id="auth-msg" style="color:var(--danger); margin-top:10px; font-size:13px; font-weight:bold;"></p>
         <p style="color:#64748b; font-size:11px; margin-top:15px;">⚠️ 18+, təhqir, irqçilik və şantaj qəti qadağandır.</p>
     </div>
 </div>
@@ -910,20 +1010,33 @@ HTML_TEMPLATE = """
 let currentUser = null, selectedVideoBase64 = "", activeCommentVideoId = null, profDataCache = null;
 
 async function submitAuth(action) {
-    const username = document.getElementById("auth-user").value;
-    const password = document.getElementById("auth-pass").value;
-    const res = await fetch("/api/auth", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({action, username, password})
-    });
-    const data = await res.json();
-    if (data.status === "ok") {
-        currentUser = data.user;
-        document.getElementById("auth-screen").style.display = "none";
-        updateWonUI(currentUser.won);
-        loadVideos(); initGames(); initShop();
-    } else {
-        document.getElementById("auth-msg").innerText = data.message;
+    const msgEl = document.getElementById("auth-msg");
+    const username = document.getElementById("auth-user").value.trim();
+    const password = document.getElementById("auth-pass").value.trim();
+    if (!username || !password) {
+        msgEl.innerText = "Nik adı və parol boş ola bilməz!";
+        return;
+    }
+    msgEl.style.color = "#00f5d4";
+    msgEl.innerText = "Gözləyin...";
+    try {
+        const res = await fetch("/api/auth", {
+            method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({action, username, password})
+        });
+        const data = await res.json();
+        if (data.status === "ok") {
+            currentUser = data.user;
+            document.getElementById("auth-screen").style.display = "none";
+            updateWonUI(currentUser.won);
+            loadVideos(); initGames(); initShop();
+        } else {
+            msgEl.style.color = "#ef4444";
+            msgEl.innerText = data.message;
+        }
+    } catch (err) {
+        msgEl.style.color = "#ef4444";
+        msgEl.innerText = "Sistem xətası baş verdi!";
     }
 }
 function updateWonUI(val) { document.getElementById("header-won").innerText = val; }
