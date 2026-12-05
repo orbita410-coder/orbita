@@ -111,12 +111,8 @@ def init_db():
     except Exception as e:
         print("DB Init Xətası:", e)
 
-# Tətbiq işə düşərkən cədvəlləri yarat
 init_db()
 
-# ==========================================
-# 18+ VƏ TƏHLÜKƏSİZLİK MODERASİYA SİSTEMİ
-# ==========================================
 BANNED_KEYWORDS = [
     "18+", "porno", "porn", "sex", "seks", "çılpaq", "cilpaq", "nude", "xxx",
     "şantaj", "santaj", "blackmail", "irqçi", "irqcilik", "racism", "nazi",
@@ -165,1812 +161,9 @@ def login_required(f):
         return f(*args, **kwargs)
     return decorated
 
-# ==========================================
-# AUTH (QEYDİYYAT VƏ GİRİŞ)
-# ==========================================
-@app.route("/api/auth", methods=["POST"])
-def auth():
-    try:
-        data = request.json or {}
-        action = data.get("action")
-        username = data.get("username", "").strip()
-        password = data.get("password", "").strip()
-
-        if not username or not password:
-            return jsonify({"status": "error", "message": "Nik adı və parol boş ola bilməz!"})
-
-        if not check_content_safety(username):
-            return jsonify({"status": "error", "message": "Bu nik adı təhlükəsizlik qaydalarına ziddir!"})
-
-        init_db()
-        conn = get_db()
-        cur = conn.cursor()
-
-        if action == "register":
-            cur.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(%s)", (username,))
-            if cur.fetchone():
-                cur.close()
-                conn.close()
-                return jsonify({"status": "error", "message": "Bu nik adı artıq istifadə olunub! Başqa ad seçin."})
-
-            hashed_pw = generate_password_hash(password)
-            avatar = f"https://api.dicebear.com/7.x/bottts/svg?seed={username}"
-            cur.execute(
-                "INSERT INTO users (username, password, avatar, won) VALUES (%s, %s, %s, 50) RETURNING id, username, won, avatar, bio",
-                (username, hashed_pw, avatar)
-            )
-            user = cur.fetchone()
-            conn.commit()
-            session["user_id"] = user["id"]
-            cur.close()
-            conn.close()
-            return jsonify({"status": "ok", "user": user})
-
-        elif action == "login":
-            cur.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(%s)", (username,))
-            user = cur.fetchone()
-            cur.close()
-            conn.close()
-
-            if not user or not check_password_hash(user["password"], password):
-                return jsonify({"status": "error", "message": "Nik adı və ya parol yanlışdır!"})
-            if user["is_banned"]:
-                return jsonify({"status": "error", "message": f"HESABINIZ BLOKLANIB! Səbəb: {user['ban_reason']}"})
-
-            session["user_id"] = user["id"]
-            return jsonify({"status": "ok", "user": {
-                "id": user["id"], "username": user["username"], "won": user["won"],
-                "avatar": user["avatar"], "bio": user["bio"]
-            }})
-        return jsonify({"status": "error", "message": "Yanlış sorğu!"})
-    except Exception as e:
-        return jsonify({"status": "error", "message": f"Sistem xətası: {str(e)}"})
-
-@app.route("/api/logout", methods=["POST"])
-def logout():
-    session.clear()
-    return jsonify({"status": "ok"})
-
-@app.route("/api/delete_account", methods=["POST"])
-@login_required
-def delete_account():
-    uid = session["user_id"]
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM users WHERE id = %s", (uid,))
-    conn.commit()
-    cur.close()
-    conn.close()
-    session.clear()
-    return jsonify({"status": "ok"})
 
 # ==========================================
-# VİDEO LENTİ, AXTARIŞ, YÜKLƏMƏ VƏ ETKİNLİKLƏR
-# ==========================================
-@app.route("/api/videos", methods=["GET"])
-@login_required
-def get_videos():
-    q = request.args.get("q", "").strip()
-    uid = session["user_id"]
-    conn = get_db()
-    cur = conn.cursor()
-
-    sql = """
-        SELECT v.*, u.username, u.avatar,
-               COALESCE(vi.is_liked, FALSE) as user_liked,
-               COALESCE(vi.is_saved, FALSE) as user_saved,
-               EXISTS(SELECT 1 FROM follows WHERE follower_id = %s AND following_id = v.user_id) as is_following
-        FROM videos v
-        JOIN users u ON v.user_id = u.id
-        LEFT JOIN video_interactions vi ON vi.video_id = v.id AND vi.user_id = %s
-        WHERE u.is_banned = FALSE
-    """
-    params = [uid, uid]
-    if q:
-        sql += " AND (LOWER(v.title) LIKE LOWER(%s) OR LOWER(u.username) LIKE LOWER(%s))"
-        params.extend([f"%{q}%", f"%{q}%"])
-    sql += " ORDER BY v.created_at DESC"
-
-    cur.execute(sql, tuple(params))
-    videos = cur.fetchall()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok", "videos": videos})
-
-@app.route("/api/upload_video", methods=["POST"])
-@login_required
-def upload_video():
-    uid = session["user_id"]
-    data = request.json or {}
-    title = data.get("title", "").strip()
-    video_data = data.get("video_data", "")
-    allow_comments = bool(data.get("allow_comments", True))
-    allow_download = bool(data.get("allow_download", True))
-
-    if not title or not video_data:
-        return jsonify({"status": "error", "message": "Başlıq və video mütləqdir!"})
-
-    if not check_content_safety(title, uid):
-        session.clear()
-        return jsonify({"status": "banned", "message": "18+, təhqir, irqçilik və ya şantaj məzmunu aşkarlandı! Hesabınız həmişəlik bloklandı."})
-
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO videos (user_id, title, video_data, allow_comments, allow_download) VALUES (%s, %s, %s, %s, %s) RETURNING id",
-        (uid, title, video_data, allow_comments, allow_download)
-    )
-    conn.commit()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok", "message": "Video uğurla paylaşıldı!"})
-
-@app.route("/api/video_action", methods=["POST"])
-@login_required
-def video_action():
-    uid = session["user_id"]
-    data = request.json or {}
-    vid = data.get("video_id")
-    action = data.get("action")
-
-    conn = get_db()
-    cur = conn.cursor()
-
-    cur.execute("SELECT user_id, title FROM videos WHERE id = %s", (vid,))
-    video = cur.fetchone()
-    if not video:
-        cur.close()
-        conn.close()
-        return jsonify({"status": "error"})
-
-    cur.execute("SELECT username FROM users WHERE id = %s", (uid,))
-    me = cur.fetchone()["username"]
-
-    if action == "watch":
-        cur.execute("INSERT INTO watch_history (user_id, video_id) VALUES (%s, %s)", (uid, vid))
-
-    elif action == "like":
-        cur.execute("""
-            INSERT INTO video_interactions (user_id, video_id, is_liked) VALUES (%s, %s, TRUE)
-            ON CONFLICT (user_id, video_id) DO UPDATE SET is_liked = NOT video_interactions.is_liked
-            RETURNING is_liked
-        """, (uid, vid))
-        liked = cur.fetchone()["is_liked"]
-        diff = 1 if liked else -1
-        cur.execute("UPDATE videos SET likes_count = GREATEST(0, likes_count + %s) WHERE id = %s", (diff, vid))
-        if liked and video["user_id"] != uid:
-            cur.execute(
-                "INSERT INTO notifications (user_id, sender_name, message, target_type, target_id) VALUES (%s, %s, %s, 'video', %s)",
-                (video["user_id"], me, f"{me} sizin '{video['title']}' videonuzu bəyəndi ❤️", vid)
-            )
-
-    elif action == "save":
-        cur.execute("""
-            INSERT INTO video_interactions (user_id, video_id, is_saved) VALUES (%s, %s, TRUE)
-            ON CONFLICT (user_id, video_id) DO UPDATE SET is_saved = NOT video_interactions.is_saved
-        """, (uid, vid))
-
-    elif action == "comment":
-        text = data.get("text", "").strip()
-        if not check_content_safety(text, uid):
-            conn.commit()
-            session.clear()
-            return jsonify({"status": "banned", "message": "Qadağan olunmuş sözlər səbəbilə hesabınız bloklandı!"})
-        if text:
-            cur.execute("INSERT INTO comments (user_id, video_id, content) VALUES (%s, %s, %s)", (uid, vid, text))
-            if video["user_id"] != uid:
-                cur.execute(
-                    "INSERT INTO notifications (user_id, sender_name, message, target_type, target_id) VALUES (%s, %s, %s, 'video', %s)",
-                    (video["user_id"], me, f"{me} videonuza şərh yazdı: '{text}'", vid)
-                )
-
-    conn.commit()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok"})
-
-@app.route("/api/comments/<int:vid>", methods=["GET"])
-@login_required
-def get_comments(vid):
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT c.*, u.username, u.avatar FROM comments c
-        JOIN users u ON c.user_id = u.id
-        WHERE c.video_id = %s ORDER BY c.created_at DESC
-    """, (vid,))
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok", "comments": rows})
-
-@app.route("/api/delete_comment/<int:cid>", methods=["POST"])
-@login_required
-def delete_comment(cid):
-    uid = session["user_id"]
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM comments WHERE id = %s AND user_id = %s", (cid, uid))
-    conn.commit()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok"})
-
-# ==========================================
-# OYUNLAR VƏ MAĞAZA
-# ==========================================
-
-# =====================================================================
-# YENİ OYUN MODULU (15 OYUN) - KÖHNƏ OYUN KODLARININ YERİNƏ QOYULacaq
-# =====================================================================
-
-COMMON_STYLE = """
-<style>
-    body { background-color: #09090b; color: #f4f4f5; font-family: sans-serif; }
-</style>
-"""
-
-GAMES_CATALOG = [
-    {"slug": "soz-ovcusu", "name": "Söz Ovçusu (WOW)", "icon": "🔤", "bg": "linear-gradient(135deg, #ea580c, #9a3412)", "desc": "Sözdə gizlənmiş hərfi tap və bal qazan."},
-    {"slug": "zeka-yarisi", "name": "Zəka Yarışı", "icon": "🧠", "bg": "linear-gradient(135deg, #2563eb, #1e3a8a)", "desc": "25 saniyəlik vaxt bitmədən suala düzgün cavab ver."},
-    {"slug": "mina-sahesi", "name": "Mina Sahəsi", "icon": "💣", "bg": "linear-gradient(135deg, #dc2626, #7f1d1d)", "desc": "Minalara toxunmadan 5 almaz xanasını aç."},
-    {"slug": "gizli-kod", "name": "Gizli Kod (1-100)", "icon": "🔢", "bg": "linear-gradient(135deg, #7c3aed, #4c1d95)", "desc": "6 cəhd ərzində gizli rəqəmi düzgün təxmin et."},
-    {"slug": "das-kagiz-qayci", "name": "Daş, Kağız, Qayçı", "icon": "✊", "bg": "linear-gradient(135deg, #059669, #064e3b)", "desc": "Süni intellektə qarşı klassik əl dueli."},
-    {"slug": "ildir-riyaziyyat", "name": "İldırım Riyaziyyat", "icon": "⚡", "bg": "linear-gradient(135deg, #d97706, #78350f)", "desc": "15 saniyə içində misalı sürətlə həll et."},
-    {"slug": "reng-telesi", "name": "Rəng Tələsi", "icon": "🎨", "bg": "linear-gradient(135deg, #db2777, #831843)", "desc": "Sözün mənasını yox, yazıldığı rəngi 12 saniyəyə tap."},
-    {"slug": "qizil-sikke", "name": "Qızıl Sikkə", "icon": "🪙", "bg": "linear-gradient(135deg, #ca8a04, #713f12)", "desc": "Yazı yoxsa Tura? Şansını sına."},
-    {"slug": "yaddas-matrisi", "name": "Yaddaş Matrisi", "icon": "🧩", "bg": "linear-gradient(135deg, #0284c7, #0c4a6e)", "desc": "2 saniyəlik yanan 4 xananı yadda saxla və tap."},
-    {"slug": "kosmik-refleks", "name": "Kosmik Refleks", "icon": "🚀", "bg": "linear-gradient(135deg, #4f46e5, #1e1b4b)", "desc": "Hədəf yaşıl olan kimi 0.65 saniyədən tez kliklə."},
-    {"slug": "qac-qazan", "name": "QAÇ QAZAN", "icon": "🏃", "bg": "linear-gradient(135deg, #f97316, #1d4ed8)", "desc": "WİN_WİD köynəkli qaçışçı ilə manelərdən qaç, 12 qızıl 🪙 yığ!"},
-    {"slug": "hedef-vuran", "name": "Hədəf Vuran", "icon": "🎯", "bg": "linear-gradient(135deg, #16a34a, #14532d)", "desc": "16 saniyə ərzində hərəkət edən 7 hədəfi vur."},
-    {"slug": "reqem-sirasi", "name": "Rəqəm Sırası", "icon": "🔢", "bg": "linear-gradient(135deg, #9333ea, #3b0764)", "desc": "1-dən 12-yə qədər rəqəmləri ardıcıl və sürətli seç."},
-    {"slug": "kasa-qifli", "name": "Kasa Qıfılı", "icon": "🔐", "bg": "linear-gradient(135deg, #b45309, #451a03)", "desc": "5 cəhdə ipuçları ilə 3 rəqəmli kasa kodunu tap."},
-    {"slug": "meteor-yagisi", "name": "Meteor Yağışı", "icon": "☄️", "bg": "linear-gradient(135deg, #e11d48, #4c0519)", "desc": "Saniyəsiz sağ qal; hər 15 saniyədə +1 WON qazan!"}
-]
-
-OYUN_MENU_TEMPLATE = '''
-<!DOCTYPE html>
-<html lang="az">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>WİN_WİD - Oyunlar Bölməsi</title>
-    ''' + COMMON_STYLE + '''
-    <style>
-        .games-wrapper {
-            flex: 1;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            padding: 15px;
-            box-sizing: border-box;
-        }
-        .top-score-bar {
-            width: 100%;
-            max-width: 900px;
-            background: rgba(24, 24, 27, 0.92);
-            border: 1px solid rgba(249, 115, 22, 0.4);
-            border-radius: 18px;
-            padding: 14px 20px;
-            margin-bottom: 20px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 10px;
-            box-sizing: border-box;
-        }
-        .won-pill {
-            background: #f97316;
-            color: #000;
-            padding: 6px 14px;
-            border-radius: 12px;
-            font-weight: 800;
-            font-size: 15px;
-        }
-        .rules-pill {
-            font-size: 13px;
-            font-weight: 700;
-            color: #d4d4d8;
-        }
-        .games-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-            gap: 18px;
-            width: 100%;
-            max-width: 900px;
-        }
-        .game-card {
-            background: rgba(24, 24, 27, 0.92);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            border-radius: 22px;
-            overflow: hidden;
-            box-shadow: 0 15px 35px rgba(0,0,0,0.6);
-            transition: transform 0.2s, border-color 0.2s;
-            display: flex;
-            flex-direction: column;
-            justify-content: space-between;
-        }
-        .game-card:hover {
-            transform: translateY(-5px);
-            border-color: #f97316;
-        }
-        .game-cover {
-            height: 115px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 52px;
-            position: relative;
-        }
-        .game-number-badge {
-            position: absolute;
-            top: 10px;
-            left: 12px;
-            background: rgba(0, 0, 0, 0.65);
-            color: #fff;
-            font-size: 12px;
-            font-weight: 800;
-            padding: 4px 10px;
-            border-radius: 10px;
-            border: 1px solid rgba(255,255,255,0.15);
-        }
-        .game-body {
-            padding: 18px;
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-            text-align: center;
-            flex: 1;
-            justify-content: space-between;
-        }
-        .game-title {
-            font-size: 18px;
-            font-weight: 800;
-            color: #f97316;
-            margin: 0;
-        }
-        .game-desc {
-            font-size: 13px;
-            color: #a1a1aa;
-            margin: 0;
-            line-height: 1.4;
-        }
-        .play-btn {
-            background: linear-gradient(135deg, #f97316, #ea580c);
-            color: white;
-            border: none;
-            padding: 12px;
-            border-radius: 12px;
-            font-weight: 700;
-            font-size: 14px;
-            cursor: pointer;
-            text-decoration: none;
-            box-shadow: 0 4px 15px rgba(249, 115, 22, 0.35);
-            display: block;
-            margin-top: 6px;
-        }
-        .play-btn:hover { opacity: 0.92; }
-    </style>
-</head>
-<body>
-    {{ header|safe }}
-
-    <div class="games-wrapper">
-        <div class="top-score-bar">
-            <div class="won-pill">💰 Balans: {{ user_points }} WON</div>
-            <div class="rules-pill">🏆 Qələbə: +3 Bal &nbsp;|&nbsp; 💥 Məğlubiyyət: -1 Bal</div>
-        </div>
-
-        <h2 style="color: #f97316; margin: 0 0 22px 0; font-size: 24px; text-align: center;">🎮 WİN_WİD OYUN ARENASI (15 OYUN)</h2>
-        
-        <div class="games-grid">
-            {% for g in games %}
-                <div class="game-card">
-                    <div class="game-cover" style="background: {{ g.bg }};">
-                        <span class="game-number-badge">#{{ loop.index }}</span>
-                        <span>{{ g.icon }}</span>
-                    </div>
-                    <div class="game-body">
-                        <div>
-                            <h3 class="game-title">{{ g.name }}</h3>
-                            <p class="game-desc" style="margin-top:6px;">{{ g.desc }}</p>
-                        </div>
-                        <a href="/oyun/oyna/{{ g.slug }}" class="play-btn">Oyna 🚀</a>
-                    </div>
-                </div>
-            {% endfor %}
-        </div>
-    </div>
-</body>
-</html>
-'''
-
-GAME_PLAY_TEMPLATE = '''
-<!DOCTYPE html>
-<html lang="az">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>WİN_WİD - {{ game.name }}</title>
-    ''' + COMMON_STYLE + '''
-    <style>
-        .arena-wrapper {
-            flex: 1;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            padding: 15px;
-            box-sizing: border-box;
-        }
-        .arena-card {
-            background: rgba(24, 24, 27, 0.95);
-            border: 1px solid rgba(249, 115, 22, 0.45);
-            border-radius: 24px;
-            padding: 24px;
-            width: 100%;
-            max-width: 540px;
-            box-shadow: 0 20px 45px rgba(0,0,0,0.8);
-            text-align: center;
-            box-sizing: border-box;
-        }
-        .arena-card.wide-panel {
-            max-width: 640px;
-            padding: 28px;
-        }
-        .arena-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 16px;
-            padding-bottom: 12px;
-            border-bottom: 1px solid rgba(255,255,255,0.1);
-        }
-        .bal-badge {
-            background: #f97316;
-            color: #000;
-            font-weight: 800;
-            padding: 5px 12px;
-            border-radius: 10px;
-            font-size: 14px;
-        }
-        .arena-btn {
-            background: linear-gradient(135deg, #f97316, #ea580c);
-            color: #fff;
-            border: none;
-            padding: 13px 20px;
-            border-radius: 14px;
-            font-weight: 700;
-            font-size: 15px;
-            cursor: pointer;
-            width: 100%;
-            margin-top: 10px;
-            box-shadow: 0 4px 12px rgba(249, 115, 22, 0.35);
-        }
-        .arena-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-        .arena-input {
-            width: 100%;
-            padding: 14px;
-            background: #09090b;
-            border: 1.5px solid #f97316;
-            border-radius: 14px;
-            color: #fff;
-            font-size: 18px;
-            text-align: center;
-            box-sizing: border-box;
-            margin: 12px 0;
-        }
-        .result-banner {
-            display: none;
-            margin-top: 16px;
-            padding: 14px;
-            border-radius: 14px;
-            font-weight: 800;
-            font-size: 16px;
-        }
-        .res-win { background: rgba(34, 197, 94, 0.18); border: 1px solid #4ade80; color: #4ade80; }
-        .res-lose { background: rgba(239, 68, 68, 0.18); border: 1px solid #f87171; color: #f87171; }
-        .mine-grid {
-            display: grid;
-            grid-template-columns: repeat(5, 1fr);
-            gap: 8px;
-            margin: 16px auto;
-            max-width: 310px;
-        }
-        .mine-cell {
-            aspect-ratio: 1;
-            background: #27272a;
-            border: 1px solid rgba(255,255,255,0.15);
-            border-radius: 12px;
-            font-size: 20px;
-            color: #fff;
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-weight: 800;
-        }
-        .choice-row {
-            display: flex;
-            gap: 10px;
-            justify-content: center;
-            margin: 16px 0;
-        }
-        .choice-btn {
-            flex: 1;
-            background: #27272a;
-            border: 1.5px solid #f97316;
-            color: #fff;
-            padding: 16px 10px;
-            border-radius: 16px;
-            font-size: 16px;
-            font-weight: 700;
-            cursor: pointer;
-        }
-        .choice-btn:hover { background: rgba(249, 115, 22, 0.25); }
-        #runnerCanvas {
-            width: 100%;
-            max-width: 360px;
-            height: 430px;
-            background: #111318;
-            border: 2px solid #f97316;
-            border-radius: 18px;
-            display: block;
-            margin: 10px auto;
-            touch-action: none;
-        }
-        #meteorCanvas {
-            width: 100%;
-            max-width: 460px;
-            height: 440px;
-            background: #09090b;
-            border: 2px solid #f97316;
-            border-radius: 18px;
-            display: block;
-            margin: 10px auto;
-            touch-action: none;
-        }
-        .steer-controls {
-            display: flex;
-            gap: 12px;
-            max-width: 460px;
-            margin: 10px auto 0 auto;
-        }
-        .steer-btn {
-            flex: 1;
-            padding: 15px;
-            border-radius: 14px;
-            border: 1.5px solid #f97316;
-            background: #27272a;
-            color: #fff;
-            font-size: 18px;
-            font-weight: 800;
-            cursor: pointer;
-        }
-        .steer-btn:active { background: #f97316; color: #000; }
-        .back-link {
-            display: inline-block;
-            margin-top: 18px;
-            color: #a1a1aa;
-            text-decoration: none;
-            font-size: 14px;
-            font-weight: 700;
-        }
-        .back-link:hover { color: #fff; }
-    </style>
-</head>
-<body>
-    {{ header|safe }}
-
-    <div class="arena-wrapper">
-        <div class="arena-card {% if game.slug == 'meteor-yagisi' %}wide-panel{% endif %}">
-            <div class="arena-header">
-                <span style="font-size:18px; font-weight:800; color:#f97316;">{{ game.icon }} {{ game.name }}</span>
-                <span class="bal-badge">💰 <span id="liveWonDisplay">{{ user_points }}</span> WON</span>
-            </div>
-
-            <div id="gameStage"></div>
-
-            <div id="resultBanner" class="result-banner"></div>
-            <button id="restartBtn" class="arena-btn" style="display:none; background:#27272a; border:1px solid #f97316;" onclick="initCurrentGame()">🔄 Yenidən Oyna</button>
-
-            <a href="/oyun" class="back-link">← Bütün Oyunlara Qayıt</a>
-        </div>
-    </div>
-
-    <script>
-        const GAME_SLUG = "{{ game.slug }}";
-        let roundFinished = false;
-        let activeCleanup = null;
-
-        function submitGameOutcome(isWin, customText) {
-            if (roundFinished) return;
-            roundFinished = true;
-            if (typeof activeCleanup === 'function') {
-                activeCleanup();
-                activeCleanup = null;
-            }
-
-            fetch('/api/oyun/netice', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ win: isWin })
-            })
-            .then(r => r.json())
-            .then(data => {
-                if (data.success) {
-                    document.getElementById('liveWonDisplay').innerText = data.new_points;
-                }
-                const banner = document.getElementById('resultBanner');
-                banner.style.display = 'block';
-                banner.className = 'result-banner ' + (isWin ? 'res-win' : 'res-lose');
-                banner.innerHTML = isWin
-                    ? `🎉 QƏLƏBƏ! (+3 WON)<br><span style="font-size:14px; font-weight:600;">${customText || ''}</span>`
-                    : `💥 UDUZDUN! (-1 WON)<br><span style="font-size:14px; font-weight:600;">${customText || ''}</span>`;
-                document.getElementById('restartBtn').style.display = 'block';
-            });
-        }
-
-        function initCurrentGame() {
-            if (typeof activeCleanup === 'function') {
-                activeCleanup();
-                activeCleanup = null;
-            }
-            roundFinished = false;
-            document.getElementById('resultBanner').style.display = 'none';
-            document.getElementById('restartBtn').style.display = 'none';
-            const stage = document.getElementById('gameStage');
-            stage.innerHTML = '';
-
-            if (GAME_SLUG === 'soz-ovcusu') {
-                const words = ["AZƏRBAYCAN", "KOMPÜTER", "PROQRAM", "İNFORMASİYA", "QƏLƏBƏ", "KODLAŞMA", "TEXNOLOGİYA", "KAİNAT", "İLDİRIM", "İMPERİYA"];
-                const word = words[Math.floor(Math.random() * words.length)];
-                const idx = Math.floor(Math.random() * word.length);
-                const hidden = word[idx];
-                const masked = word.slice(0, idx) + "_" + word.slice(idx + 1);
-
-                stage.innerHTML = `
-                    <p style="color:#d4d4d8;">Sözdə çatışmayan 1 hərfi tap:</p>
-                    <div style="font-size:30px; font-weight:800; letter-spacing:6px; color:#f97316; background:#09090b; padding:14px; border-radius:14px; margin:14px 0;">${masked}</div>
-                    <input type="text" id="wowIn" class="arena-input" maxlength="1" placeholder="Hərf...">
-                    <button class="arena-btn" id="wowBtn">Yoxla 🎯</button>
-                `;
-                document.getElementById('wowBtn').onclick = () => {
-                    const val = document.getElementById('wowIn').value.trim().toLocaleUpperCase('az-AZ');
-                    if (!val) return;
-                    if (val === hidden) submitGameOutcome(true, `Tam söz: ${word}`);
-                    else submitGameOutcome(false, `Düzgün hərf '${hidden}' idi (${word})`);
-                };
-            }
-            else if (GAME_SLUG === 'zeka-yarisi') {
-                const qs = [
-                    {q: "Azərbaycanın paytaxtı haradır?", a: "bakı"},
-                    {q: "Günəş sisteminin ən böyük planeti hansıdır?", a: "yupiter"},
-                    {q: "Dünyanın ən uzun çayı hansıdır?", a: "nil"},
-                    {q: "Suyun kimyəvi formulu nədir?", a: "h2o"},
-                    {q: "Şahmat taxtasında neçə xana var?", a: "64"},
-                    {q: "Dünyanın ən hündür dağı hansıdır?", a: "everest"},
-                    {q: "Futbolda bir komandada meydanda neçə oyunçu olur?", a: "11"},
-                    {q: "Azərbaycan Xalq Cümhuriyyəti neçənci ildə qurulub?", a: "1918"}
-                ];
-                const item = qs[Math.floor(Math.random() * qs.length)];
-                let sec = 25;
-                stage.innerHTML = `
-                    <div id="qTimer" style="font-size:22px; font-weight:800; color:#ef4444; margin-bottom:10px;">⏱️ ${sec} san</div>
-                    <p style="font-size:18px; font-weight:700; color:#fff;">${item.q}</p>
-                    <input type="text" id="qIn" class="arena-input" placeholder="Cavabınız...">
-                    <button class="arena-btn" id="qBtn">Cavabı Təsdiqlə</button>
-                `;
-                const iv = setInterval(() => {
-                    if (roundFinished) { clearInterval(iv); return; }
-                    sec--;
-                    document.getElementById('qTimer').innerText = `⏱️ ${sec} san`;
-                    if (sec <= 0) {
-                        clearInterval(iv);
-                        submitGameOutcome(false, `Vaxt bitdi! Cavab: ${item.a}`);
-                    }
-                }, 1000);
-                activeCleanup = () => clearInterval(iv);
-                document.getElementById('qBtn').onclick = () => {
-                    clearInterval(iv);
-                    const val = document.getElementById('qIn').value.trim().toLowerCase();
-                    if (!val) return;
-                    if (val === item.a) submitGameOutcome(true, `Düzgün cavab: ${item.a}`);
-                    else submitGameOutcome(false, `Səhv! Düzgün cavab: ${item.a}`);
-                };
-            }
-            else if (GAME_SLUG === 'mina-sahesi') {
-                const total = 25;
-                let mines = new Set();
-                while (mines.size < 5) mines.add(Math.floor(Math.random() * total));
-                let safeOpened = 0;
-
-                stage.innerHTML = `<p style="color:#d4d4d8; margin:0;">25 xanadan 5-i minadır! <b>5 təhlükəsiz xana</b> aç və qazan (<span id="safeCnt">0</span>/5)</p><div class="mine-grid" id="mineGrid"></div>`;
-                const grid = document.getElementById('mineGrid');
-                for (let i = 0; i < total; i++) {
-                    const cell = document.createElement('button');
-                    cell.className = 'mine-cell';
-                    cell.innerText = '❓';
-                    cell.onclick = () => {
-                        if (roundFinished || cell.dataset.opened) return;
-                        cell.dataset.opened = "1";
-                        if (mines.has(i)) {
-                            cell.style.background = '#dc2626';
-                            cell.innerText = '💣';
-                            submitGameOutcome(false, "Minaya düşdün!");
-                        } else {
-                            cell.style.background = '#16a34a';
-                            cell.innerText = '💎';
-                            safeOpened++;
-                            document.getElementById('safeCnt').innerText = safeOpened;
-                            if (safeOpened >= 5) {
-                                submitGameOutcome(true, "5 almaz tapdın və minalardan yayındın!");
-                            }
-                        }
-                    };
-                    grid.appendChild(cell);
-                }
-            }
-            else if (GAME_SLUG === 'gizli-kod') {
-                const secret = Math.floor(Math.random() * 100) + 1;
-                let tries = 6;
-                stage.innerHTML = `
-                    <p style="color:#d4d4d8;">1 ilə 100 arasında gizli rəqəmi <b>6 cəhdə</b> tap!</p>
-                    <p id="hintTxt" style="color:#fb923c; font-weight:700;">Qalan cəhd: ${tries}</p>
-                    <input type="number" id="numIn" class="arena-input" min="1" max="100" placeholder="1 - 100">
-                    <button class="arena-btn" id="numBtn">Təxmin Et 🔢</button>
-                `;
-                document.getElementById('numBtn').onclick = () => {
-                    const g = parseInt(document.getElementById('numIn').value);
-                    if (isNaN(g)) return;
-                    tries--;
-                    if (g === secret) {
-                        submitGameOutcome(true, `Gizli rəqəm ${secret} idi!`);
-                    } else if (tries <= 0) {
-                        submitGameOutcome(false, `Cəhdlər bitdi! Gizli rəqəm ${secret} idi.`);
-                    } else {
-                        const dir = g < secret ? "⬆️ Daha BÖYÜK rəqəm yaz!" : "⬇️ Daha KİÇİK rəqəm yaz!";
-                        document.getElementById('hintTxt').innerText = `${dir} (Qalan cəhd: ${tries})`;
-                        document.getElementById('numIn').value = '';
-                    }
-                };
-            }
-            else if (GAME_SLUG === 'das-kagiz-qayci') {
-                const opts = [
-                    {id: 'das', label: '✊ Daş'},
-                    {id: 'kagiz', label: '✋ Kağız'},
-                    {id: 'qayci', label: '✌️ Qayçı'}
-                ];
-                stage.innerHTML = `<p style="color:#d4d4d8;">Həmləni seç və rəqibi məğlub et:</p><div class="choice-row" id="rpsRow"></div>`;
-                const row = document.getElementById('rpsRow');
-                opts.forEach(o => {
-                    const b = document.createElement('button');
-                    b.className = 'choice-btn';
-                    b.innerText = o.label;
-                    b.onclick = () => {
-                        const bot = opts[Math.floor(Math.random() * 3)];
-                        if (o.id === bot.id) {
-                            alert(`Heç-heçə! İkiniz də ${bot.label} seçdiniz. Yenidən seç!`);
-                            return;
-                        }
-                        const win = (o.id === 'das' && bot.id === 'qayci') ||
-                                    (o.id === 'kagiz' && bot.id === 'das') ||
-                                    (o.id === 'qayci' && bot.id === 'kagiz');
-                        submitGameOutcome(win, `Sən: ${o.label} | Rəqib: ${bot.label}`);
-                    };
-                    row.appendChild(b);
-                });
-            }
-            else if (GAME_SLUG === 'ildir-riyaziyyat') {
-                const a = Math.floor(Math.random() * 25) + 10;
-                const b = Math.floor(Math.random() * 20) + 5;
-                const c = Math.floor(Math.random() * 10) + 2;
-                const ans = (a + b) - c;
-                let sec = 15;
-                stage.innerHTML = `
-                    <div id="mTimer" style="font-size:22px; font-weight:800; color:#ef4444;">⏱️ ${sec} san</div>
-                    <div style="font-size:32px; font-weight:800; color:#f97316; margin:16px 0;">(${a} + ${b}) - ${c} = ?</div>
-                    <input type="number" id="mIn" class="arena-input" placeholder="Cavab...">
-                    <button class="arena-btn" id="mBtn">Hesabla ⚡</button>
-                `;
-                const iv = setInterval(() => {
-                    if (roundFinished) { clearInterval(iv); return; }
-                    sec--;
-                    document.getElementById('mTimer').innerText = `⏱️ ${sec} san`;
-                    if (sec <= 0) {
-                        clearInterval(iv);
-                        submitGameOutcome(false, `Vaxt bitdi! Cavab: ${ans}`);
-                    }
-                }, 1000);
-                activeCleanup = () => clearInterval(iv);
-                document.getElementById('mBtn').onclick = () => {
-                    clearInterval(iv);
-                    const val = parseInt(document.getElementById('mIn').value);
-                    if (val === ans) submitGameOutcome(true, `Düzgün cavab: ${ans}`);
-                    else submitGameOutcome(false, `Səhv! Düzgün cavab: ${ans}`);
-                };
-            }
-            else if (GAME_SLUG === 'reng-telesi') {
-                const colors = [
-                    {name: "QIRMIZI", hex: "#ef4444"},
-                    {name: "YAŞIL", hex: "#22c55e"},
-                    {name: "GÖY", hex: "#3b82f6"},
-                    {name: "SARI", hex: "#eab308"}
-                ];
-                const wordObj = colors[Math.floor(Math.random() * colors.length)];
-                const inkObj = colors[Math.floor(Math.random() * colors.length)];
-                let sec = 12;
-
-                stage.innerHTML = `
-                    <div id="cTimer" style="font-size:20px; font-weight:800; color:#ef4444;">⏱️ ${sec} san</div>
-                    <p style="color:#d4d4d8; font-size:14px;">Sözün mənasını yox, <b>HANSİ RƏNGDƏ YAZILDIĞINI</b> seç!</p>
-                    <div style="font-size:38px; font-weight:900; color:${inkObj.hex}; margin:16px 0;">${wordObj.name}</div>
-                    <div class="choice-row" id="cRow" style="flex-wrap:wrap;"></div>
-                `;
-                const iv = setInterval(() => {
-                    if (roundFinished) { clearInterval(iv); return; }
-                    sec--;
-                    document.getElementById('cTimer').innerText = `⏱️ ${sec} san`;
-                    if (sec <= 0) {
-                        clearInterval(iv);
-                        submitGameOutcome(false, `Vaxt bitdi! Rəng ${inkObj.name} idi.`);
-                    }
-                }, 1000);
-                activeCleanup = () => clearInterval(iv);
-                const row = document.getElementById('cRow');
-                colors.forEach(c => {
-                    const b = document.createElement('button');
-                    b.className = 'choice-btn';
-                    b.style.minWidth = '42%';
-                    b.innerText = c.name;
-                    b.onclick = () => {
-                        clearInterval(iv);
-                        if (c.name === inkObj.name) submitGameOutcome(true, `Əla diqqət! Rəng ${inkObj.name} idi.`);
-                        else submitGameOutcome(false, `Tələyə düşdün! Yazı ${inkObj.name} rəngdə idi.`);
-                    };
-                    row.appendChild(b);
-                });
-            }
-            else if (GAME_SLUG === 'qizil-sikke') {
-                stage.innerHTML = `
-                    <div style="font-size:64px; margin:12px 0;">🪙</div>
-                    <p style="color:#d4d4d8;">Qızıl sikkə havaya atılır! Hansı üzü düşəcək?</p>
-                    <div class="choice-row">
-                        <button class="choice-btn" id="coinYazi">👑 YAZI</button>
-                        <button class="choice-btn" id="coinTura">🦅 TURA</button>
-                    </div>
-                `;
-                const flip = (pick) => {
-                    const res = Math.random() < 0.5 ? 'YAZI' : 'TURA';
-                    submitGameOutcome(pick === res, `Sikkə ${res} düşdü!`);
-                };
-                document.getElementById('coinYazi').onclick = () => flip('YAZI');
-                document.getElementById('coinTura').onclick = () => flip('TURA');
-            }
-            else if (GAME_SLUG === 'yaddas-matrisi') {
-                const total = 16;
-                let targets = new Set();
-                while (targets.size < 4) targets.add(Math.floor(Math.random() * total));
-                let found = 0;
-                let canClick = false;
-
-                stage.innerHTML = `<p id="memInfo" style="color:#fb923c; font-weight:700;">Yanan 4 yaşıl xananı yadda saxla! (2 saniyə)</p><div class="mine-grid" style="grid-template-columns: repeat(4, 1fr); max-width:260px;" id="memGrid"></div>`;
-                const grid = document.getElementById('memGrid');
-                const cells = [];
-
-                for (let i = 0; i < total; i++) {
-                    const c = document.createElement('button');
-                    c.className = 'mine-cell';
-                    c.style.background = targets.has(i) ? '#22c55e' : '#27272a';
-                    c.onclick = () => {
-                        if (!canClick || roundFinished || c.dataset.done) return;
-                        c.dataset.done = "1";
-                        if (targets.has(i)) {
-                            c.style.background = '#22c55e';
-                            c.innerText = '✓';
-                            found++;
-                            if (found === 4) submitGameOutcome(true, "Bütün xanaları dəqiq yadda saxladın!");
-                        } else {
-                            c.style.background = '#dc2626';
-                            c.innerText = '✕';
-                            submitGameOutcome(false, "Yanlış xanaya basdın!");
-                        }
-                    };
-                    grid.appendChild(c);
-                    cells.push(c);
-                }
-
-                const tm = setTimeout(() => {
-                    cells.forEach(c => c.style.background = '#27272a');
-                    canClick = true;
-                    const info = document.getElementById('memInfo');
-                    if (info) info.innerText = "İndi həmin 4 xananı tap!";
-                }, 2000);
-                activeCleanup = () => clearTimeout(tm);
-            }
-            else if (GAME_SLUG === 'kosmik-refleks') {
-                stage.innerHTML = `
-                    <p style="color:#d4d4d8;">Qırmızı hədəf <b>YAŞILA</b> çevrilən kimi <b>0.65 saniyədən tez</b> bas!</p>
-                    <button id="reflexPad" style="width:100%; height:150px; border-radius:20px; border:none; background:#dc2626; color:#fff; font-size:22px; font-weight:800; cursor:pointer; margin:12px 0;">GÖZLƏ...</button>
-                `;
-                const pad = document.getElementById('reflexPad');
-                let readyTime = 0;
-                const delay = Math.floor(Math.random() * 2500) + 1500;
-
-                const t = setTimeout(() => {
-                    if (roundFinished) return;
-                    pad.style.background = '#16a34a';
-                    pad.innerText = 'İNDİ BAS! ⚡';
-                    readyTime = performance.now();
-                }, delay);
-                activeCleanup = () => clearTimeout(t);
-
-                pad.onclick = () => {
-                    if (roundFinished) return;
-                    if (!readyTime) {
-                        clearTimeout(t);
-                        submitGameOutcome(false, "Çox tez basdın! Yaşıl olmasını gözləməli idin.");
-                    } else {
-                        const diff = Math.round(performance.now() - readyTime);
-                        if (diff <= 650) submitGameOutcome(true, `Reaksiya sürətin: ${diff} ms (Əla!)`);
-                        else submitGameOutcome(false, `Gecikdin! Sürətin: ${diff} ms (Limit: 650 ms)`);
-                    }
-                };
-            }
-            else if (GAME_SLUG === 'qac-qazan') {
-                const targetCoins = 12;
-                stage.innerHTML = `
-                    <div style="display:flex; justify-content:space-between; font-size:14px; font-weight:800; color:#fbbf24; margin-bottom:6px;">
-                        <span>🪙 Qızıl: <span id="runCoins">0</span> / ${targetCoins}</span>
-                        <span id="shieldStatus" style="color:#38bdf8;">🛡️ Qalxan: Yoxdur</span>
-                    </div>
-                    <canvas id="runnerCanvas" width="360" height="430"></canvas>
-                    <div class="steer-controls">
-                        <button type="button" class="steer-btn" id="btnLeft">⬅️ SOLA</button>
-                        <button type="button" class="steer-btn" id="btnRight">SAĞA ➡️</button>
-                    </div>
-                `;
-
-                const canvas = document.getElementById('runnerCanvas');
-                const ctx = canvas.getContext('2d');
-                const lanes = [60, 180, 300];
-                let lane = 1;
-                let playerX = lanes[lane];
-                const playerY = 345;
-                let coinsCollected = 0;
-                let hasShield = false;
-                let speed = 4.2;
-                let frame = 0;
-                let stripeOffset = 0;
-                let items = [];
-
-                function moveLane(delta) {
-                    if (roundFinished) return;
-                    lane = Math.max(0, Math.min(2, lane + delta));
-                }
-
-                function onKey(e) {
-                    if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'a') moveLane(-1);
-                    if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'd') moveLane(1);
-                }
-                window.addEventListener('keydown', onKey);
-                document.getElementById('btnLeft').onclick = () => moveLane(-1);
-                document.getElementById('btnRight').onclick = () => moveLane(1);
-
-                let touchStartX = 0;
-                canvas.addEventListener('touchstart', e => { touchStartX = e.touches[0].clientX; });
-                canvas.addEventListener('touchend', e => {
-                    const diff = e.changedTouches[0].clientX - touchStartX;
-                    if (diff < -25) moveLane(-1);
-                    if (diff > 25) moveLane(1);
-                });
-
-                function drawRoad() {
-                    ctx.fillStyle = '#18181b';
-                    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-                    ctx.fillStyle = '#ea580c';
-                    ctx.fillRect(0, 0, 10, canvas.height);
-                    ctx.fillRect(canvas.width - 10, 0, 10, canvas.height);
-
-                    stripeOffset = (stripeOffset + speed) % 40;
-                    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
-                    ctx.lineWidth = 3;
-                    ctx.setLineDash([20, 20]);
-                    ctx.lineDashOffset = -stripeOffset;
-                    [120, 240].forEach(x => {
-                        ctx.beginPath();
-                        ctx.moveTo(x, 0);
-                        ctx.lineTo(x, canvas.height);
-                        ctx.stroke();
-                    });
-                    ctx.setLineDash([]);
-                }
-
-                function drawRunner(x, y, step) {
-                    const legSwing = Math.sin(step * 0.35) * 8;
-
-                    ctx.fillStyle = 'rgba(0,0,0,0.45)';
-                    ctx.beginPath();
-                    ctx.ellipse(x, y + 34, 18, 6, 0, 0, Math.PI * 2);
-                    ctx.fill();
-
-                    if (hasShield) {
-                        ctx.strokeStyle = '#38bdf8';
-                        ctx.lineWidth = 3;
-                        ctx.beginPath();
-                        ctx.arc(x, y, 34, 0, Math.PI * 2);
-                        ctx.stroke();
-                    }
-
-                    ctx.strokeStyle = '#09090b';
-                    ctx.lineWidth = 8;
-                    ctx.lineCap = 'round';
-                    ctx.beginPath();
-                    ctx.moveTo(x - 7, y + 10);
-                    ctx.lineTo(x - 7 + legSwing, y + 30);
-                    ctx.moveTo(x + 7, y + 10);
-                    ctx.lineTo(x + 7 - legSwing, y + 30);
-                    ctx.stroke();
-
-                    ctx.fillStyle = '#2563eb';
-                    ctx.beginPath();
-                    ctx.roundRect(x - 16, y - 16, 32, 28, 7);
-                    ctx.fill();
-
-                    ctx.fillStyle = '#1d4ed8';
-                    ctx.fillRect(x - 23, y - 14, 8, 12);
-                    ctx.fillRect(x + 15, y - 14, 8, 12);
-
-                    ctx.fillStyle = '#f97316';
-                    ctx.beginPath();
-                    ctx.arc(x, y - 7, 6.5, 0, Math.PI * 2);
-                    ctx.fill();
-                    ctx.fillStyle = '#ffffff';
-                    ctx.font = 'bold 7px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.fillText('W', x, y - 4.5);
-
-                    ctx.fillStyle = '#ffffff';
-                    ctx.font = '900 7px sans-serif';
-                    ctx.fillText('WİN_WİD', x, y + 6);
-
-                    ctx.fillStyle = '#eab308';
-                    ctx.beginPath();
-                    ctx.arc(x, y - 26, 11, 0, Math.PI * 2);
-                    ctx.fill();
-                }
-
-                function spawnWave() {
-                    const obsLane = Math.floor(Math.random() * 3);
-                    items.push({ lane: obsLane, y: -25, type: 'obstacle', icon: '🚧' });
-
-                    const freeLanes = [0, 1, 2].filter(l => l !== obsLane);
-                    const coinLane = freeLanes[Math.floor(Math.random() * freeLanes.length)];
-                    items.push({ lane: coinLane, y: -25, type: 'coin', icon: '🪙' });
-
-                    if (frame % 320 === 0 && freeLanes.length > 1) {
-                        const shLane = freeLanes.find(l => l !== coinLane);
-                        if (shLane !== undefined) {
-                            items.push({ lane: shLane, y: -65, type: 'shield', icon: '🛡️' });
-                        }
-                    }
-                }
-
-                let animId = null;
-                function loop() {
-                    if (roundFinished) return;
-                    frame++;
-                    speed = Math.min(8.5, 4.2 + frame * 0.002);
-
-                    const targetX = lanes[lane];
-                    playerX += (targetX - playerX) * 0.25;
-
-                    if (frame % 52 === 1) spawnWave();
-
-                    drawRoad();
-
-                    for (let i = items.length - 1; i >= 0; i--) {
-                        const it = items[i];
-                        it.y += speed;
-                        const ix = lanes[it.lane];
-
-                        ctx.font = '28px sans-serif';
-                        ctx.textAlign = 'center';
-                        ctx.textBaseline = 'middle';
-                        ctx.fillText(it.icon, ix, it.y);
-
-                        if (Math.abs(it.y - playerY) < 28 && Math.abs(ix - playerX) < 26) {
-                            if (it.type === 'coin') {
-                                coinsCollected++;
-                                document.getElementById('runCoins').innerText = coinsCollected;
-                                items.splice(i, 1);
-                                if (coinsCollected >= targetCoins) {
-                                    submitGameOutcome(true, `${targetCoins} qızıl toplayaraq qalib gəldin!`);
-                                    return;
-                                }
-                            } else if (it.type === 'shield') {
-                                hasShield = true;
-                                document.getElementById('shieldStatus').innerText = '🛡️ Qalxan: AKTİV';
-                                items.splice(i, 1);
-                            } else if (it.type === 'obstacle') {
-                                items.splice(i, 1);
-                                if (hasShield) {
-                                    hasShield = false;
-                                    document.getElementById('shieldStatus').innerText = '🛡️ Qalxan: İstifadə olundu';
-                                } else {
-                                    drawRunner(playerX, playerY, frame);
-                                    submitGameOutcome(false, `Maniyəyə dəydin! Toplanan qızıl: ${coinsCollected}/${targetCoins}`);
-                                    return;
-                                }
-                            }
-                        } else if (it.y > canvas.height + 30) {
-                            items.splice(i, 1);
-                        }
-                    }
-
-                    drawRunner(playerX, playerY, frame);
-                    animId = requestAnimationFrame(loop);
-                }
-
-                activeCleanup = () => {
-                    window.removeEventListener('keydown', onKey);
-                    if (animId) cancelAnimationFrame(animId);
-                };
-                animId = requestAnimationFrame(loop);
-            }
-            else if (GAME_SLUG === 'hedef-vuran') {
-                let hits = 0;
-                const goal = 7;
-                let sec = 16;
-                stage.innerHTML = `
-                    <div style="display:flex; justify-content:space-between; font-weight:800; margin-bottom:8px;">
-                        <span style="color:#4ade80;">🎯 Vurulan: <span id="hitCnt">0</span>/${goal}</span>
-                        <span id="tSec" style="color:#ef4444;">⏱️ ${sec} san</span>
-                    </div>
-                    <div id="shootBox" style="position:relative; width:100%; height:240px; background:#09090b; border:1.5px solid #f97316; border-radius:16px; overflow:hidden;"></div>
-                `;
-                const box = document.getElementById('shootBox');
-                const target = document.createElement('button');
-                target.innerText = '🎯';
-                target.style.cssText = 'position:absolute; width:46px; height:46px; border-radius:50%; border:none; background:#f97316; font-size:24px; cursor:pointer; transition:all 0.15s;';
-                box.appendChild(target);
-
-                function moveTarget() {
-                    const maxX = box.clientWidth - 52;
-                    const maxY = box.clientHeight - 52;
-                    target.style.left = Math.max(4, Math.floor(Math.random() * maxX)) + 'px';
-                    target.style.top = Math.max(4, Math.floor(Math.random() * maxY)) + 'px';
-                }
-                moveTarget();
-
-                target.onclick = () => {
-                    if (roundFinished) return;
-                    hits++;
-                    document.getElementById('hitCnt').innerText = hits;
-                    if (hits >= goal) {
-                        submitGameOutcome(true, `${goal} hədəfi vaxtında vurdun!`);
-                    } else {
-                        moveTarget();
-                    }
-                };
-
-                const hopIv = setInterval(() => { if (!roundFinished) moveTarget(); }, 1100);
-                const secIv = setInterval(() => {
-                    if (roundFinished) return;
-                    sec--;
-                    document.getElementById('tSec').innerText = `⏱️ ${sec} san`;
-                    if (sec <= 0) {
-                        submitGameOutcome(false, `Vaxt bitdi! ${hits}/${goal} hədəf vuruldu.`);
-                    }
-                }, 1000);
-                activeCleanup = () => { clearInterval(hopIv); clearInterval(secIv); };
-            }
-            else if (GAME_SLUG === 'reqem-sirasi') {
-                let nextNum = 1;
-                let sec = 18;
-                const nums = Array.from({length: 12}, (_, i) => i + 1).sort(() => Math.random() - 0.5);
-
-                stage.innerHTML = `
-                    <div style="display:flex; justify-content:space-between; font-weight:800; margin-bottom:8px;">
-                        <span style="color:#fb923c;">Növbəti rəqəm: <span id="nextNumLbl">1</span></span>
-                        <span id="seqSec" style="color:#ef4444;">⏱️ ${sec} san</span>
-                    </div>
-                    <div class="mine-grid" style="grid-template-columns: repeat(4, 1fr); max-width:290px;" id="seqGrid"></div>
-                `;
-                const grid = document.getElementById('seqGrid');
-                nums.forEach(n => {
-                    const b = document.createElement('button');
-                    b.className = 'mine-cell';
-                    b.innerText = n;
-                    b.onclick = () => {
-                        if (roundFinished || b.disabled) return;
-                        if (n === nextNum) {
-                            b.disabled = true;
-                            b.style.background = '#16a34a';
-                            nextNum++;
-                            if (nextNum > 12) {
-                                submitGameOutcome(true, "1-dən 12-yə qədər ardıcıllığı tamamladın!");
-                            } else {
-                                document.getElementById('nextNumLbl').innerText = nextNum;
-                            }
-                        } else {
-                            b.style.background = '#dc2626';
-                            submitGameOutcome(false, `Səhv sıra! ${nextNum} rəqəminə basmalı idin.`);
-                        }
-                    };
-                    grid.appendChild(b);
-                });
-
-                const iv = setInterval(() => {
-                    if (roundFinished) return;
-                    sec--;
-                    document.getElementById('seqSec').innerText = `⏱️ ${sec} san`;
-                    if (sec <= 0) submitGameOutcome(false, `Vaxt bitdi! ${nextNum - 1}/12 rəqəm tapıldı.`);
-                }, 1000);
-                activeCleanup = () => clearInterval(iv);
-            }
-            else if (GAME_SLUG === 'kasa-qifli') {
-                const code = [
-                    Math.floor(Math.random() * 9) + 1,
-                    Math.floor(Math.random() * 9) + 1,
-                    Math.floor(Math.random() * 9) + 1
-                ];
-                let attempts = 5;
-                stage.innerHTML = `
-                    <p style="color:#d4d4d8; font-size:14px;">3 rəqəmli gizli kodu <b>5 cəhdə</b> tap (rəqəmlər 1-9 arasıdır).</p>
-                    <p id="lockTries" style="color:#fb923c; font-weight:800;">Qalan cəhd: ${attempts}</p>
-                    <input type="text" id="lockIn" class="arena-input" maxlength="3" placeholder="Məs: 372">
-                    <button class="arena-btn" id="lockBtn">Qıfılı Yoxla 🔐</button>
-                    <div id="lockLogs" style="margin-top:12px; font-size:13px; text-align:left; color:#d4d4d8;"></div>
-                `;
-                document.getElementById('lockBtn').onclick = () => {
-                    const raw = document.getElementById('lockIn').value.trim();
-                    if (!/^[1-9]{3}$/.test(raw)) {
-                        alert("1-9 arası 3 rəqəm daxil et (məs: 482)");
-                        return;
-                    }
-                    const guess = raw.split('').map(Number);
-                    attempts--;
-
-                    let exact = 0;
-                    for (let i = 0; i < 3; i++) {
-                        if (guess[i] === code[i]) exact++;
-                    }
-
-                    if (exact === 3) {
-                        submitGameOutcome(true, `Kasa açıldı! Kod: ${code.join('')}`);
-                        return;
-                    }
-
-                    let clues = [];
-                    for (let i = 0; i < 3; i++) {
-                        if (guess[i] === code[i]) clues.push(`${guess[i]}: ✅ Düz yerdədir`);
-                        else if (code.includes(guess[i])) clues.push(`${guess[i]}: 🟡 Kodda var, yeri səhvdir`);
-                        else clues.push(`${guess[i]}: ❌ Kodda yoxdur`);
-                    }
-
-                    document.getElementById('lockLogs').innerHTML += `<div style="padding:6px; background:#09090b; border-radius:8px; margin-bottom:6px;"><b>${raw}</b> → ${clues.join(' | ')}</div>`;
-                    document.getElementById('lockIn').value = '';
-
-                    if (attempts <= 0) {
-                        submitGameOutcome(false, `Cəhdlər bitdi! Gizli kod: ${code.join('')}`);
-                    } else {
-                        document.getElementById('lockTries').innerText = `Qalan cəhd: ${attempts}`;
-                    }
-                };
-            }
-            else if (GAME_SLUG === 'meteor-yagisi') {
-                let survivedSec = 0;
-                let earnedWon = 0;
-                let gameOver = false;
-
-                stage.innerHTML = `
-                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; font-size:15px; font-weight:800; margin-bottom:8px;">
-                        <span style="color:#38bdf8;">⏱️ Vaxt: <span id="metSec">0</span> san</span>
-                        <span style="color:#fbbf24;">🪙 Qazanılan: +<span id="metWon">0</span> WON (hər 15 san = +1 WON)</span>
-                    </div>
-                    <canvas id="meteorCanvas" width="420" height="440"></canvas>
-                    <div class="steer-controls">
-                        <button type="button" class="steer-btn" id="mLeft">⬅️ SOLA</button>
-                        <button type="button" class="steer-btn" id="mRight">SAĞA ➡️</button>
-                    </div>
-                `;
-
-                const canvas = document.getElementById('meteorCanvas');
-                const ctx = canvas.getContext('2d');
-                let px = canvas.width / 2;
-                const py = canvas.height - 42;
-                let dir = 0;
-                let meteors = [];
-                let f = 0;
-
-                function awardOneWon() {
-                    fetch('/api/oyun/netice', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ delta: 1 })
-                    })
-                    .then(r => r.json())
-                    .then(data => {
-                        if (data.success) {
-                            document.getElementById('liveWonDisplay').innerText = data.new_points;
-                        }
-                    });
-                }
-
-                const setDir = d => dir = d;
-                document.getElementById('mLeft').onmousedown = () => setDir(-1);
-                document.getElementById('mLeft').onmouseup = () => setDir(0);
-                document.getElementById('mLeft').ontouchstart = e => { e.preventDefault(); setDir(-1); };
-                document.getElementById('mLeft').ontouchend = () => setDir(0);
-
-                document.getElementById('mRight').onmousedown = () => setDir(1);
-                document.getElementById('mRight').onmouseup = () => setDir(0);
-                document.getElementById('mRight').ontouchstart = e => { e.preventDefault(); setDir(1); };
-                document.getElementById('mRight').ontouchend = () => setDir(0);
-
-                const onK = e => {
-                    if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'a') setDir(-1);
-                    if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'd') setDir(1);
-                };
-                const onKup = () => setDir(0);
-                window.addEventListener('keydown', onK);
-                window.addEventListener('keyup', onKup);
-
-                const secIv = setInterval(() => {
-                    if (roundFinished || gameOver) return;
-                    survivedSec++;
-                    const secEl = document.getElementById('metSec');
-                    if (secEl) secEl.innerText = survivedSec;
-
-                    if (survivedSec % 15 === 0) {
-                        earnedWon++;
-                        const wonEl = document.getElementById('metWon');
-                        if (wonEl) wonEl.innerText = earnedWon;
-                        awardOneWon();
-                    }
-                }, 1000);
-
-                let raf = null;
-                function mLoop() {
-                    if (roundFinished || gameOver) return;
-                    f++;
-                    px = Math.max(26, Math.min(canvas.width - 26, px + dir * 6));
-
-                    const spawnRate = Math.max(11, 22 - Math.floor(survivedSec / 12));
-                    if (f % spawnRate === 0) {
-                        meteors.push({
-                            x: Math.random() * (canvas.width - 40) + 20,
-                            y: -22,
-                            spd: 3.4 + Math.min(4.5, survivedSec * 0.06) + Math.random() * 1.8
-                        });
-                    }
-
-                    ctx.fillStyle = '#09090b';
-                    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-                    ctx.font = '32px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    ctx.fillText('🚀', px, py);
-
-                    for (let i = meteors.length - 1; i >= 0; i--) {
-                        const m = meteors[i];
-                        m.y += m.spd;
-                        ctx.font = '28px sans-serif';
-                        ctx.fillText('☄️', m.x, m.y);
-
-                        if (Math.hypot(m.x - px, m.y - py) < 28) {
-                            gameOver = true;
-                            submitGameOutcome(false, `Meteor raketinə dəydi! Sağ qalma: ${survivedSec} san | Qazanılan: +${earnedWon} WON`);
-                            return;
-                        }
-                        if (m.y > canvas.height + 25) meteors.splice(i, 1);
-                    }
-                    raf = requestAnimationFrame(mLoop);
-                }
-
-                activeCleanup = () => {
-                    clearInterval(secIv);
-                    window.removeEventListener('keydown', onK);
-                    window.removeEventListener('keyup', onKup);
-                    if (raf) cancelAnimationFrame(raf);
-                };
-                raf = requestAnimationFrame(mLoop);
-            }
-        }
-
-        initCurrentGame();
-    </script>
-</body>
-</html>
-'''
-
-@app.route('/oyun')
-def oyun():
-    if 'user' not in session:
-        return redirect(url_for('index'))
-    current_user = session['user']
-    has_unread_notifs = False
-    user_points = 0
-    try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT id FROM notifications WHERE username = %s AND is_read = 0", (current_user,))
-        has_unread_notifs = cursor.fetchone() is not None
-        cursor.execute("SELECT points FROM users WHERE nickname = %s", (current_user,))
-        res = cursor.fetchone()
-        user_points = res[0] if res and res[0] is not None else 0
-        cursor.close()
-        conn.close()
-    except Exception as e:
-        print(f"Oyun route DB error: {e}")
-
-    header_html = get_header_template(has_unread_notifs)
-    return render_template_string(OYUN_MENU_TEMPLATE, header=header_html, games=GAMES_CATALOG, user_points=user_points)
-
-@app.route('/oyun/oyna/<slug>')
-def oyun_oyna(slug):
-    if 'user' not in session:
-        return redirect(url_for('index'))
-    game = next((g for g in GAMES_CATALOG if g['slug'] == slug), None)
-    if not game:
-        return redirect(url_for('oyun'))
-
-    current_user = session['user']
-    has_unread_notifs = False
-    user_points = 0
-    try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT id FROM notifications WHERE username = %s AND is_read = 0", (current_user,))
-        has_unread_notifs = cursor.fetchone() is not None
-        cursor.execute("SELECT points FROM users WHERE nickname = %s", (current_user,))
-        res = cursor.fetchone()
-        user_points = res[0] if res and res[0] is not None else 0
-        cursor.close()
-        conn.close()
-    except Exception as e:
-        print(f"Oyun oyna DB error: {e}")
-
-    header_html = get_header_template(has_unread_notifs)
-    return render_template_string(GAME_PLAY_TEMPLATE, header=header_html, game=game, user_points=user_points)
-
-@app.route('/api/oyun/netice', methods=['POST'])
-def api_oyun_netice():
-    if 'user_id' not in session and 'user' not in session:
-        return jsonify({'success': False, 'error': 'Giriş edilməyib'}), 401
-
-    uid = session.get('user_id')
-    data = request.get_json(silent=True) or {}
-
-    conn = get_db()
-    cur = conn.cursor()
-    
-    # Köhnə bazada istifadəçinin xallarını 'won' sütunundan oxuyuruq
-    if uid:
-        cur.execute("SELECT won FROM users WHERE id = %s", (uid,))
-    else:
-        current_user = session.get('user')
-        cur.execute("SELECT won FROM users WHERE nickname = %s", (current_user,))
-        
-    row = cur.fetchone()
-    current_points = (row[0] if row and row[0] is not None else 0)
-
-    if 'delta' in data:
-        delta = int(data.get('delta', 0))
-        new_points = max(0, current_points + delta)
-    else:
-        is_win = bool(data.get('win'))
-        if is_win:
-            new_points = current_points + 3
-        else:
-            new_points = max(0, current_points - 1)
-
-    # Yenilənmiş balı birbaşa 'won' sütununa yazırıq
-    if uid:
-        cur.execute("UPDATE users SET won = %s WHERE id = %s", (new_points, uid))
-    else:
-        current_user = session.get('user')
-        cur.execute("UPDATE users SET won = %s WHERE nickname = %s", (new_points, current_user))
-        
-    conn.commit()
-    cur.close()
-    conn.close()
-
-    return jsonify({'success': True, 'new_points': new_points})
-
-@app.route("/api/buy_item", methods=["POST"])
-@login_required
-def buy_item():
-    uid = session["user_id"]
-    data = request.json or {}
-    item_name = data.get("name")
-    price = int(data.get("price", 0))
-
-    if price > 300 or price <= 0:
-        return jsonify({"status": "error", "message": "Yanlış qiymət!"})
-
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT won FROM users WHERE id = %s", (uid,))
-    current_won = cur.fetchone()["won"]
-
-    if current_won < price:
-        cur.close()
-        conn.close()
-        return jsonify({"status": "error", "message": "Kifayət qədər Won balansınız yoxdur!"})
-
-    cur.execute("UPDATE users SET won = won - %s WHERE id = %s RETURNING won", (price, uid))
-    new_won = cur.fetchone()["won"]
-    cur.execute("INSERT INTO user_inventory (user_id, item_name) VALUES (%s, %s)", (uid, item_name))
-    conn.commit()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok", "won": new_won, "message": f"'{item_name}' uğurla alındı!"})
-
-# ==========================================
-# CANLI YAYIM SİSTEMİ
-# ==========================================
-@app.route("/api/lives", methods=["GET"])
-@login_required
-def get_lives():
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT l.*, u.username, u.avatar FROM live_streams l
-        JOIN users u ON l.host_id = u.id
-        WHERE l.is_active = TRUE ORDER BY l.created_at DESC
-    """)
-    lives = cur.fetchall()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok", "lives": lives})
-
-@app.route("/api/live_control", methods=["POST"])
-@login_required
-def live_control():
-    uid = session["user_id"]
-    data = request.json or {}
-    action = data.get("action")
-    conn = get_db()
-    cur = conn.cursor()
-
-    if action == "start":
-        title = data.get("title", "Orbita Canlı Yayım")
-        if not check_content_safety(title, uid):
-            conn.commit()
-            session.clear()
-            return jsonify({"status": "banned", "message": "Qadağan olunmuş başlıq! Hesabınız bloklandı."})
-        cur.execute("UPDATE live_streams SET is_active = FALSE WHERE host_id = %s", (uid,))
-        cur.execute("INSERT INTO live_streams (host_id, title) VALUES (%s, %s) RETURNING id", (uid, title))
-        lid = cur.fetchone()["id"]
-        conn.commit()
-        cur.close()
-        conn.close()
-        return jsonify({"status": "ok", "live_id": lid})
-
-    elif action == "toggle_pause":
-        lid = data.get("live_id")
-        cur.execute("UPDATE live_streams SET is_paused = NOT is_paused WHERE id = %s AND host_id = %s RETURNING is_paused", (lid, uid))
-        res = cur.fetchone()
-        conn.commit()
-        cur.close()
-        conn.close()
-        return jsonify({"status": "ok", "is_paused": res["is_paused"] if res else False})
-
-    elif action == "toggle_comments":
-        lid = data.get("live_id")
-        cur.execute("UPDATE live_streams SET comments_enabled = NOT comments_enabled WHERE id = %s AND host_id = %s RETURNING comments_enabled", (lid, uid))
-        res = cur.fetchone()
-        conn.commit()
-        cur.close()
-        conn.close()
-        return jsonify({"status": "ok", "comments_enabled": res["comments_enabled"] if res else True})
-
-    elif action == "end":
-        lid = data.get("live_id")
-        cur.execute("UPDATE live_streams SET is_active = FALSE WHERE id = %s AND host_id = %s", (lid, uid))
-        conn.commit()
-        cur.close()
-        conn.close()
-        return jsonify({"status": "ok"})
-
-    elif action == "like_tap":
-        lid = data.get("live_id")
-        cur.execute("UPDATE live_streams SET likes_count = likes_count + 1 WHERE id = %s RETURNING likes_count, host_id", (lid,))
-        row = cur.fetchone()
-        if row and row["likes_count"] % 100 == 0:
-            cur.execute("UPDATE users SET won = won + 10 WHERE id = %s", (row["host_id"],))
-        conn.commit()
-        cur.close()
-        conn.close()
-        return jsonify({"status": "ok", "likes_count": row["likes_count"] if row else 0})
-
-    elif action == "gift":
-        lid = data.get("live_id")
-        price = int(data.get("price", 0))
-        gift_name = data.get("gift_name", "Hədiyyə")
-        if price > 500 or price <= 0:
-            return jsonify({"status": "error", "message": "Hədiyyə maksimum 500 Won ola bilər!"})
-        cur.execute("SELECT won, username FROM users WHERE id = %s", (uid,))
-        sender = cur.fetchone()
-        if sender["won"] < price:
-            cur.close()
-            conn.close()
-            return jsonify({"status": "error", "message": "Balansınızda kifayət qədər Won yoxdur!"})
-        cur.execute("SELECT host_id FROM live_streams WHERE id = %s", (lid,))
-        host = cur.fetchone()
-        if host:
-            cur.execute("UPDATE users SET won = won - %s WHERE id = %s RETURNING won", (price, uid))
-            new_won = cur.fetchone()["won"]
-            cur.execute("UPDATE users SET won = won + %s WHERE id = %s", (price, host["host_id"]))
-            conn.commit()
-            cur.close()
-            conn.close()
-            return jsonify({"status": "ok", "won": new_won, "sender": sender["username"], "gift": gift_name})
-
-# ==========================================
-# PROFİL VƏ DİGƏR FUNKSİYALAR
-# ==========================================
-@app.route("/api/profile_data", methods=["GET"])
-@login_required
-def profile_data():
-    uid = session["user_id"]
-    conn = get_db()
-    cur = conn.cursor()
-
-    cur.execute("SELECT id, username, bio, avatar, won FROM users WHERE id = %s", (uid,))
-    user = cur.fetchone()
-
-    cur.execute("SELECT COUNT(*) as c FROM follows WHERE following_id = %s", (uid,))
-    followers = cur.fetchone()["c"]
-
-    cur.execute("SELECT COUNT(*) as c FROM follows WHERE follower_id = %s", (uid,))
-    following = cur.fetchone()["c"]
-
-    cur.execute("SELECT * FROM videos WHERE user_id = %s ORDER BY created_at DESC", (uid,))
-    my_videos = cur.fetchall()
-
-    cur.execute("""
-        SELECT v.*, u.username FROM videos v
-        JOIN video_interactions vi ON v.id = vi.video_id
-        JOIN users u ON v.user_id = u.id
-        WHERE vi.user_id = %s AND vi.is_liked = TRUE
-    """, (uid,))
-    liked_videos = cur.fetchall()
-
-    cur.execute("""
-        SELECT c.id, c.content, c.created_at, v.title as video_title FROM comments c
-        JOIN videos v ON c.video_id = v.id
-        WHERE c.user_id = %s ORDER BY c.created_at DESC
-    """, (uid,))
-    comment_history = cur.fetchall()
-
-    cur.execute("""
-        SELECT w.watched_at, v.title, u.username FROM watch_history w
-        JOIN videos v ON w.video_id = v.id
-        JOIN users u ON v.user_id = u.id
-        WHERE w.user_id = %s ORDER BY w.watched_at DESC LIMIT 50
-    """, (uid,))
-    watch_history = cur.fetchall()
-
-    cur.execute("SELECT item_name, purchased_at FROM user_inventory WHERE user_id = %s ORDER BY purchased_at DESC", (uid,))
-    inventory = cur.fetchall()
-
-    cur.close()
-    conn.close()
-    return jsonify({
-        "status": "ok", "user": user, "followers": followers, "following": following,
-        "my_videos": my_videos, "liked_videos": liked_videos,
-        "comment_history": comment_history, "watch_history": watch_history, "inventory": inventory
-    })
-
-@app.route("/api/update_profile", methods=["POST"])
-@login_required
-def update_profile():
-    uid = session["user_id"]
-    data = request.json or {}
-    username = data.get("username", "").strip()
-    bio = data.get("bio", "").strip()
-    avatar = data.get("avatar", "").strip()
-
-    if not check_content_safety(username + " " + bio, uid):
-        session.clear()
-        return jsonify({"status": "banned", "message": "Qadağan olunmuş məzmun! Hesabınız bloklandı."})
-
-    conn = get_db()
-    cur = conn.cursor()
-    try:
-        cur.execute("UPDATE users SET username = %s, bio = %s, avatar = %s WHERE id = %s", (username, bio, avatar, uid))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        cur.close()
-        conn.close()
-        return jsonify({"status": "error", "message": "Bu nik adı artıq tutulub!"})
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok"})
-
-@app.route("/api/follow", methods=["POST"])
-@login_required
-def follow():
-    uid = session["user_id"]
-    target_id = (request.json or {}).get("target_id")
-    if uid == target_id:
-        return jsonify({"status": "error"})
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT 1 FROM follows WHERE follower_id = %s AND following_id = %s", (uid, target_id))
-    if cur.fetchone():
-        cur.execute("DELETE FROM follows WHERE follower_id = %s AND following_id = %s", (uid, target_id))
-        following = False
-    else:
-        cur.execute("INSERT INTO follows (follower_id, following_id) VALUES (%s, %s)", (uid, target_id))
-        following = True
-        cur.execute("SELECT username FROM users WHERE id = %s", (uid,))
-        me = cur.fetchone()["username"]
-        cur.execute("INSERT INTO notifications (user_id, sender_name, message, target_type, target_id) VALUES (%s, %s, %s, 'user', %s)",
-                    (target_id, me, f"{me} sizi izləməyə başladı 👤", uid))
-    conn.commit()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok", "following": following})
-
-@app.route("/api/notifications", methods=["GET"])
-@login_required
-def get_notifications():
-    uid = session["user_id"]
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM notifications WHERE user_id = %s ORDER BY created_at DESC LIMIT 40", (uid,))
-    notifs = cur.fetchall()
-    cur.execute("""
-        SELECT dm.*, u.username as sender_name FROM direct_messages dm
-        JOIN users u ON dm.sender_id = u.id
-        WHERE dm.receiver_id = %s ORDER BY dm.created_at DESC LIMIT 30
-    """, (uid,))
-    dms = cur.fetchall()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok", "notifications": notifs, "messages": dms})
-
-@app.route("/api/send_dm", methods=["POST"])
-@login_required
-def send_dm():
-    uid = session["user_id"]
-    data = request.json or {}
-    receiver_name = data.get("receiver_name", "").strip()
-    text = data.get("message", "").strip()
-
-    if not check_content_safety(text, uid):
-        session.clear()
-        return jsonify({"status": "banned", "message": "Qadağan olunmuş mesaj! Hesabınız bloklandı."})
-
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(%s)", (receiver_name,))
-    rec = cur.fetchone()
-    if not rec:
-        cur.close()
-        conn.close()
-        return jsonify({"status": "error", "message": "İstifadəçi tapılmadı!"})
-
-    cur.execute("SELECT username FROM users WHERE id = %s", (uid,))
-    me = cur.fetchone()["username"]
-    cur.execute("INSERT INTO direct_messages (sender_id, receiver_id, message) VALUES (%s, %s, %s)", (uid, rec["id"], text))
-    cur.execute("INSERT INTO notifications (user_id, sender_name, message, target_type, target_id) VALUES (%s, %s, %s, 'dm', %s)",
-                (rec["id"], me, f"{me} sizə şəxsi mesaj göndərdi: '{text}'", uid))
-    conn.commit()
-    cur.close()
-    conn.close()
-    return jsonify({"status": "ok", "message": "Mesaj göndərildi!"})
-
-# ==========================================
-# HTML FRONTEND TEMPLATE
+# HTML FRONTEND TEMPLATE VƏ BÖLMƏLƏR (FRONTEND)
 # ==========================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -2030,14 +223,13 @@ HTML_TEMPLATE = """
         video { width: 100%; border-radius: 12px; max-height: 450px; background: #000; }
         .v-actions { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
         .v-actions button { flex: 1; font-size: 13px; padding: 8px; background: #1e293b; }
-        .games-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 12px; }
-        .game-card { background: var(--card); padding: 15px; border-radius: 14px; text-align: center; border: 1px solid #334155; cursor: pointer; }
-        .game-card:hover { border-color: var(--accent2); }
+        .games-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+        .game-card { background: var(--card); padding: 15px; border-radius: 14px; text-align: center; border: 1px solid #334155; cursor: pointer; transition: 0.2s; }
+        .game-card:hover { border-color: var(--accent2); transform: translateY(-3px); }
         #fullscreen-game {
             position: fixed; inset: 0; background: #05070e; z-index: 5000; display: none;
             flex-direction: column; align-items: center; justify-content: center; padding: 20px;
         }
-        canvas#gameCanvas { background: #111827; border: 2px solid var(--accent2); border-radius: 12px; max-width: 100%; }
         .shop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 15px; }
         .shop-item { background: var(--card); padding: 15px; border-radius: 15px; text-align: center; border: 1px solid #3c096c; }
         .modal {
@@ -2056,6 +248,10 @@ HTML_TEMPLATE = """
             position: absolute; right: 20px; top: 55px; background: #1e293b; border-radius: 12px;
             padding: 10px; display: none; flex-direction: column; gap: 8px; z-index: 200; box-shadow: 0 10px 25px rgba(0,0,0,0.5);
         }
+        .arena-card { background: rgba(24, 24, 27, 0.95); border: 1px solid rgba(249, 115, 22, 0.45); border-radius: 20px; padding: 20px; width: 100%; max-width: 420px; text-align: center; }
+        .arena-input { width: 100%; padding: 12px; background: #09090b; border: 1.5px solid var(--accent2); border-radius: 12px; color: #fff; font-size: 16px; text-align: center; margin: 10px 0; }
+        .mine-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 12px auto; max-width: 260px; }
+        .mine-cell { aspect-ratio: 1; background: #27272a; border: 1px solid rgba(255,255,255,0.15); border-radius: 10px; font-size: 18px; color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; font-weight: bold; }
     </style>
 </head>
 <body>
@@ -2080,6 +276,7 @@ HTML_TEMPLATE = """
     <div class="won-badge">💰 <span id="header-won">0</span> WON</div>
 </header>
 
+<!-- 1. LENT BÖLMƏSİ -->
 <div id="panel-feed" class="panel active">
     <div style="display:flex; gap:8px; margin-bottom:15px;">
         <input type="text" id="search-input" placeholder="🔍 İstifadəçi adı və ya video axtar..." oninput="loadVideos()">
@@ -2087,18 +284,21 @@ HTML_TEMPLATE = """
     <div id="video-feed-list"></div>
 </div>
 
+<!-- 2. OYUNLAR BÖLMƏSİ -->
 <div id="panel-games" class="panel">
-    <h2 style="margin-bottom:5px;">🎮 Orbita Oyun Zalı (20 Oyun)</h2>
+    <h2 style="margin-bottom:5px;">🎮 Orbita Oyun Arenası (15 Oyun)</h2>
     <p style="color:var(--muted); font-size:13px; margin-bottom:15px;">Qalib gəl: <b>+3 WON</b> | Məğlub ol: <b>-1 WON</b></p>
     <div class="games-grid" id="games-list"></div>
 </div>
 
+<!-- 3. MAĞAZA BÖLMƏSİ -->
 <div id="panel-shop" class="panel">
     <h2 style="margin-bottom:5px;">🛒 Orbita Mağazası</h2>
     <p style="color:var(--muted); font-size:13px; margin-bottom:15px;">Maksimum 300 Won qiymətində əşyalar</p>
     <div class="shop-grid" id="shop-list"></div>
 </div>
 
+<!-- 4. VİDEO YÜKLƏMƏ BÖLMƏSİ -->
 <div id="panel-upload" class="panel">
     <div class="video-card">
         <h2>📤 Yeni Video Yüklə</h2>
@@ -2108,6 +308,7 @@ HTML_TEMPLATE = """
     </div>
 </div>
 
+<!-- 5. CANLI YAYIM BÖLMƏSİ -->
 <div id="panel-live" class="panel">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
         <h2>📡 Canlı Yayımlar</h2>
@@ -2116,6 +317,7 @@ HTML_TEMPLATE = """
     <div id="live-streams-list"></div>
 </div>
 
+<!-- 6. BİLDİRİŞLƏR VƏ MESAJLAR BÖLMƏSİ -->
 <div id="panel-notifs" class="panel">
     <h2>🔔 Bildirişlər və Şəxsi Mesajlar</h2>
     <div class="video-card" style="margin-top:10px;">
@@ -2127,6 +329,7 @@ HTML_TEMPLATE = """
     <div id="notif-list"></div>
 </div>
 
+<!-- 7. PROFİL BÖLMƏSİ -->
 <div id="panel-profile" class="panel">
     <div class="profile-top">
         <div style="display:flex; gap:15px; align-items:center;">
@@ -2265,12 +468,14 @@ HTML_TEMPLATE = """
 </div>
 
 <div id="fullscreen-game">
-    <div style="display:flex; justify-content:space-between; width:100%; max-width:500px; margin-bottom:10px;">
-        <h3 id="active-game-title">Oyun</h3>
-        <button class="btn-danger" onclick="closeGame()">Çıx</button>
+    <div class="arena-card">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; border-bottom:1px solid rgba(255,255,255,0.1); padding-bottom:8px;">
+            <span id="active-game-title" style="font-weight:bold; color:var(--accent2);">Oyun</span>
+            <button class="btn-danger" style="padding:4px 10px; font-size:12px;" onclick="closeGame()">Çıx</button>
+        </div>
+        <div id="gameStage"></div>
+        <button id="restartBtn" class="btn-cyan" style="display:none; width:100%; margin-top:12px;" onclick="restartActiveGame()">🔄 Yenidən Oyna</button>
     </div>
-    <canvas id="gameCanvas" width="360" height="480"></canvas>
-    <p id="game-instruction" style="margin-top:10px; color:var(--accent2); text-align:center;"></p>
 </div>
 
 <script>
@@ -2381,63 +586,213 @@ async function postComment() {
     openComments(activeCommentVideoId, true);
 }
 
-const GAMES_LIST = [
-    "1. Meteor Qaçışı", "2. Kosmik Atıcı", "3. Neon Pong", "4. Qızıl Ovçusu",
-    "5. Lazer Labirint", "6. Orbit Topu", "7. Sürət Testi", "8. Riyaziyyat Dueli",
-    "9. Yaddaş Kartları", "10. Blok Qıran", "11. İlan Oyunu", "12. Asteroid Mədənçisi",
-    "13. Kiber Tullanış", "14. Rəng Tapmacası", "15. Planet Müdafiəsi", "16. Tank Döyüşü",
-    "17. Ulduz Toplama", "18. Səma Yarışı", "19. Dəqiq Hədəf", "20. Orbita Boss"
+// OYUNLAR (FRONTEND)
+const GAMES_CATALOG = [
+    {slug: "soz-ovcusu", name: "Söz Ovçusu (WOW)", icon: "🔤", desc: "Sözdə gizlənmiş hərfi tap."},
+    {slug: "zeka-yarisi", name: "Zəka Yarışı", icon: "🧠", desc: "25 san. ərzində suala cavab ver."},
+    {slug: "mina-sahesi", name: "Mina Sahəsi", icon: "💣", desc: "Minalardan qaç, 5 almaz aç."},
+    {slug: "gizli-kod", name: "Gizli Kod", icon: "🔢", desc: "6 cəhdə rəqəmi tap."},
+    {slug: "das-kagiz-qayci", name: "Daş, Kağız, Qayçı", icon: "✊", desc: "Süni intellektlə duel."},
+    {slug: "ildir-riyaziyyat", name: "İldırım Riyaziyyat", icon: "⚡", desc: "15 saniyəyə misal həll et."},
+    {slug: "reng-telesi", name: "Rəng Tələsi", icon: "🎨", desc: "Yazının rəngini tap."},
+    {slug: "qizil-sikke", name: "Qızıl Sikkə", icon: "🪙", desc: "Yazı yoxsa Tura?"},
+    {slug: "yaddas-matrisi", name: "Yaddaş Matrisi", icon: "🧩", desc: "Xanaları yadda saxla."},
+    {slug: "kosmik-refleks", name: "Kosmik Refleks", icon: "🚀", desc: "Yaşıl olanda bas."},
+    {slug: "qac-qazan", name: "QAÇ QAZAN", icon: "🏃", desc: "Manelərdən qaç, qızıl yığ."},
+    {slug: "hedef-vuran", name: "Hədəf Vuran", icon: "🎯", desc: "Hədəfləri vur."},
+    {slug: "reqem-sirasi", name: "Rəqəm Sırası", icon: "🔢", desc: "1-dən 12-yə ardıcıl seç."},
+    {slug: "kasa-qifli", name: "Kasa Qıfılı", icon: "🔐", desc: "3 rəqəmli kodu tap."},
+    {slug: "meteor-yagisi", name: "Meteor Yağışı", icon: "☄️", desc: "Sağ qal, Won qazan."}
 ];
-let gameInterval = null;
+
+let activeGameSlug = null, roundFinished = false, activeTimer = null;
+
 function initGames() {
     const grid = document.getElementById("games-list");
     grid.innerHTML = "";
-    GAMES_LIST.forEach((g, idx) => {
+    GAMES_CATALOG.forEach(g => {
         grid.innerHTML += `
-            <div class="game-card" onclick="launchGame(${idx}, '${g}')">
-                <div style="font-size:30px; margin-bottom:8px;">🕹️</div>
-                <b>${g}</b>
-                <p style="font-size:11px; color:var(--accent2); margin-top:5px;">Oyna</p>
+            <div class="game-card" onclick="launchGame('${g.slug}', '${g.name}')">
+                <div style="font-size:32px; margin-bottom:8px;">${g.icon}</div>
+                <b>${g.name}</b>
+                <p style="font-size:11px; color:var(--accent2); margin-top:5px;">Oyna 🚀</p>
             </div>
         `;
     });
 }
-function launchGame(idx, title) {
+
+function launchGame(slug, name) {
+    activeGameSlug = slug;
+    roundFinished = false;
     document.getElementById("fullscreen-game").style.display = "flex";
-    document.getElementById("active-game-title").innerText = title;
-    const canvas = document.getElementById("gameCanvas");
-    const ctx = canvas.getContext("2d");
-    clearInterval(gameInterval);
-    let playerX = 150, score = 0, targetScore = 5 + (idx % 5);
-    let enemyX = Math.random() * 320, enemyY = 0, speed = 4 + (idx % 6);
-    document.getElementById("game-instruction").innerText = `Hədəf: ${targetScore} xal (+3 WON)`;
-
-    canvas.onmousemove = (e) => { playerX = e.clientX - canvas.getBoundingClientRect().left - 25; };
-    canvas.ontouchmove = (e) => { playerX = e.touches[0].clientX - canvas.getBoundingClientRect().left - 25; };
-
-    gameInterval = setInterval(async () => {
-        ctx.fillStyle = "#0b0d17"; ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.fillStyle = "#00f5d4"; ctx.fillRect(playerX, 430, 50, 20);
-        enemyY += speed;
-        ctx.fillStyle = idx % 2 === 0 ? "#fbbf24" : "#f43f5e";
-        ctx.beginPath(); ctx.arc(enemyX, enemyY, 15, 0, Math.PI * 2); ctx.fill();
-
-        if (enemyY > 420 && enemyY < 455 && enemyX > playerX - 15 && enemyX < playerX + 65) {
-            score++; enemyY = 0; enemyX = Math.random() * 330;
-            if (score >= targetScore) { clearInterval(gameInterval); await finishGame(true); }
-        } else if (enemyY > 480) { clearInterval(gameInterval); await finishGame(false); }
-        ctx.fillStyle = "#fff"; ctx.font = "18px sans-serif";
-        ctx.fillText(`Xal: ${score} / ${targetScore}`, 15, 30);
-    }, 30);
+    document.getElementById("active-game-title").innerText = name;
+    document.getElementById("restartBtn").style.display = "none";
+    renderGameStage();
 }
-async function finishGame(win) {
-    const res = await fetch("/api/game_result", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({win}) });
+
+function restartActiveGame() {
+    if (activeGameSlug) launchGame(activeGameSlug, document.getElementById("active-game-title").innerText);
+}
+
+async function submitGameOutcome(isWin) {
+    if (roundFinished) return;
+    roundFinished = true;
+    if (activeTimer) clearInterval(activeTimer);
+
+    const res = await fetch("/api/game_result", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({win: isWin})
+    });
     const data = await res.json();
     updateWonUI(data.won);
-    alert(win ? "🎉 Qalib gəldiniz! +3 WON" : "💥 Uduzdunuz! -1 WON");
-    closeGame();
+
+    const stage = document.getElementById("gameStage");
+    stage.innerHTML = isWin 
+        ? `<h3 style="color:#4ade80; margin:10px 0;">🎉 QƏLƏBƏ! (+3 WON)</h3>` 
+        : `<h3 style="color:#f87171; margin:10px 0;">💥 UDUZDUN! (-1 WON)</h3>`;
+    document.getElementById("restartBtn").style.display = "block";
 }
-function closeGame() { clearInterval(gameInterval); document.getElementById("fullscreen-game").style.display = "none"; }
+
+function renderGameStage() {
+    if (activeTimer) clearInterval(activeTimer);
+    const stage = document.getElementById("gameStage");
+    stage.innerHTML = "";
+
+    if (activeGameSlug === 'soz-ovcusu') {
+        const words = ["AZƏRBAYCAN", "KOMPÜTER", "PROQRAM", "İNFORMASİYA", "QƏLƏBƏ", "KODLAŞMA"];
+        const word = words[Math.floor(Math.random() * words.length)];
+        const idx = Math.floor(Math.random() * word.length);
+        const hidden = word[idx];
+        const masked = word.slice(0, idx) + "_" + word.slice(idx + 1);
+
+        stage.innerHTML = `
+            <p style="color:var(--muted); font-size:14px;">Çatışmayan hərfi tap:</p>
+            <div style="font-size:24px; font-weight:bold; letter-spacing:4px; color:var(--accent2); margin:12px 0;">${masked}</div>
+            <input type="text" id="gIn" class="arena-input" maxlength="1" placeholder="Hərf...">
+            <button class="btn-cyan" style="width:100%" onclick="checkWord('${hidden}', '${word}')">Yoxla</button>
+        `;
+    }
+    else if (activeGameSlug === 'zeka-yarisi') {
+        const qs = [
+            {q: "Azərbaycanın paytaxtı?", a: "bakı"},
+            {q: "Günəş sisteminin ən böyük planeti?", a: "yupiter"},
+            {q: "Dünyanın ən uzun çayı?", a: "nil"},
+            {q: "Suyun kimyəvi formulu?", a: "h2o"}
+        ];
+        const item = qs[Math.floor(Math.random() * qs.length)];
+        let sec = 20;
+        stage.innerHTML = `
+            <div id="qTimer" style="color:#ef4444; font-weight:bold; margin-bottom:8px;">⏱️ ${sec} san</div>
+            <p style="font-weight:bold; margin-bottom:10px;">${item.q}</p>
+            <input type="text" id="qIn" class="arena-input" placeholder="Cavab...">
+            <button class="btn-cyan" style="width:100%" onclick="checkTrivia('${item.a}')">Təsdiq Et</button>
+        `;
+        activeTimer = setInterval(() => {
+            sec--;
+            const tEl = document.getElementById("qTimer");
+            if (tEl) tEl.innerText = `⏱️ ${sec} san`;
+            if (sec <= 0 && !roundFinished) submitGameOutcome(false);
+        }, 1000);
+    }
+    else if (activeGameSlug === 'mina-sahesi') {
+        let mines = new Set();
+        while (mines.size < 4) mines.add(Math.floor(Math.random() * 25));
+        let opened = 0;
+        let html = `<p style="font-size:13px; color:var(--muted);">4 mina var, 4 təhlükəsiz xana aç (<span id="mCnt">0</span>/4)</p><div class="mine-grid">`;
+        for(let i=0; i<25; i++) {
+            html += `<button class="mine-cell" id="mc_${i}" onclick="clickMine(${i}, ${[...mines].includes(i)})">❓</button>`;
+        }
+        html += `</div>`;
+        stage.innerHTML = html;
+        window.mineData = {mines, opened};
+    }
+    else if (activeGameSlug === 'gizli-kod') {
+        const secret = Math.floor(Math.random() * 50) + 1;
+        window.secretNum = secret;
+        window.triesLeft = 5;
+        stage.innerHTML = `
+            <p style="font-size:13px;">1 ilə 50 arasında rəqəm (5 cəhd)</p>
+            <p id="gHint" style="color:var(--accent2); font-weight:bold; margin:6px 0;">Qalan cəhd: 5</p>
+            <input type="number" id="secretIn" class="arena-input" placeholder="1-50">
+            <button class="btn-cyan" style="width:100%" onclick="checkSecret()">Təxmin Et</button>
+        `;
+    }
+    else if (activeGameSlug === 'das-kagiz-qayci') {
+        stage.innerHTML = `
+            <p style="margin-bottom:12px;">Həmləni seç:</p>
+            <div style="display:flex; gap:8px;">
+                <button class="btn-sec" style="flex:1" onclick="playRPS('das')">✊ Daş</button>
+                <button class="btn-sec" style="flex:1" onclick="playRPS('kagiz')">✋ Kağız</button>
+                <button class="btn-sec" style="flex:1" onclick="playRPS('qayci')">✌️ Qayçı</button>
+            </div>
+        `;
+    }
+    else {
+        let sec = 5;
+        stage.innerHTML = `
+            <p style="font-size:14px; margin-bottom:10px;">Düyməyə dərhal bas!</p>
+            <div id="rTimer" style="font-size:22px; color:#ef4444; font-weight:bold; margin-bottom:10px;">${sec}</div>
+            <button class="btn-cyan" style="width:100%; padding:18px;" onclick="submitGameOutcome(true)">İNDİ BAS! ⚡</button>
+        `;
+        activeTimer = setInterval(() => {
+            sec--;
+            const el = document.getElementById("rTimer");
+            if(el) el.innerText = sec;
+            if(sec <= 0 && !roundFinished) submitGameOutcome(false);
+        }, 1000);
+    }
+}
+
+function checkWord(hidden, word) {
+    const v = document.getElementById("gIn").value.trim().toLocaleUpperCase('az-AZ');
+    submitGameOutcome(v === hidden);
+}
+function checkTrivia(ans) {
+    const v = document.getElementById("qIn").value.trim().toLowerCase();
+    submitGameOutcome(v === ans);
+}
+function clickMine(idx, isMine) {
+    if (roundFinished) return;
+    const btn = document.getElementById(`mc_${idx}`);
+    if (btn.disabled) return;
+    btn.disabled = true;
+    if (isMine) {
+        btn.style.background = "#ef4444";
+        btn.innerText = "💣";
+        submitGameOutcome(false);
+    } else {
+        btn.style.background = "#22c55e";
+        btn.innerText = "💎";
+        window.mineData.opened++;
+        document.getElementById("mCnt").innerText = window.mineData.opened;
+        if (window.mineData.opened >= 4) submitGameOutcome(true);
+    }
+}
+function checkSecret() {
+    const val = parseInt(document.getElementById("secretIn").value);
+    if (isNaN(val)) return;
+    window.triesLeft--;
+    if (val === window.secretNum) {
+        submitGameOutcome(true);
+    } else if (window.triesLeft <= 0) {
+        submitGameOutcome(false);
+    } else {
+        const hint = val < window.secretNum ? "⬆️ Daha böyük!" : "⬇️ Daha kiçik!";
+        document.getElementById("gHint").innerText = `${hint} (Qalan: ${window.triesLeft})`;
+    }
+}
+function playRPS(userChoice) {
+    const opts = ['das', 'kagiz', 'qayci'];
+    const bot = opts[Math.floor(Math.random() * 3)];
+    if (userChoice === bot) { alert("Heç-heçə! Yenidən yoxla."); return; }
+    const win = (userChoice === 'das' && bot === 'qayci') || (userChoice === 'kagiz' && bot === 'das') || (userChoice === 'qayci' && bot === 'kagiz');
+    submitGameOutcome(win);
+}
+
+function closeGame() {
+    if (activeTimer) clearInterval(activeTimer);
+    document.getElementById("fullscreen-game").style.display = "none";
+}
 
 const SHOP_ITEMS = [
     {name: "⚡ Neon Çərçivə", price: 50}, {name: "👑 VIP Nişan", price: 120},
@@ -2681,9 +1036,533 @@ function closeModal(id) { document.getElementById(id).style.display = "none"; }
 </html>
 """
 
+
+# =====================================================================
+# BÜTÜN @app.route FUNKSİYALARI (Faylın ən sonundadır)
+# =====================================================================
+
 @app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
+
+# 1. AUTH (QEYDİYYAT VƏ GİRİŞ) ROUTES
+@app.route("/api/auth", methods=["POST"])
+def auth():
+    try:
+        data = request.json or {}
+        action = data.get("action")
+        username = data.get("username", "").strip()
+        password = data.get("password", "").strip()
+
+        if not username or not password:
+            return jsonify({"status": "error", "message": "Nik adı və parol boş ola bilməz!"})
+
+        if not check_content_safety(username):
+            return jsonify({"status": "error", "message": "Bu nik adı təhlükəsizlik qaydalarına ziddir!"})
+
+        init_db()
+        conn = get_db()
+        cur = conn.cursor()
+
+        if action == "register":
+            cur.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(%s)", (username,))
+            if cur.fetchone():
+                cur.close()
+                conn.close()
+                return jsonify({"status": "error", "message": "Bu nik adı artıq istifadə olunub! Başqa ad seçin."})
+
+            hashed_pw = generate_password_hash(password)
+            avatar = f"https://api.dicebear.com/7.x/bottts/svg?seed={username}"
+            cur.execute(
+                "INSERT INTO users (username, password, avatar, won) VALUES (%s, %s, %s, 50) RETURNING id, username, won, avatar, bio",
+                (username, hashed_pw, avatar)
+            )
+            user = cur.fetchone()
+            conn.commit()
+            session["user_id"] = user["id"]
+            cur.close()
+            conn.close()
+            return jsonify({"status": "ok", "user": user})
+
+        elif action == "login":
+            cur.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(%s)", (username,))
+            user = cur.fetchone()
+            cur.close()
+            conn.close()
+
+            if not user or not check_password_hash(user["password"], password):
+                return jsonify({"status": "error", "message": "Nik adı və ya parol yanlışdır!"})
+            if user["is_banned"]:
+                return jsonify({"status": "error", "message": f"HESABINIZ BLOKLANIB! Səbəb: {user['ban_reason']}"})
+
+            session["user_id"] = user["id"]
+            return jsonify({"status": "ok", "user": {
+                "id": user["id"], "username": user["username"], "won": user["won"],
+                "avatar": user["avatar"], "bio": user["bio"]
+            }})
+        return jsonify({"status": "error", "message": "Yanlış sorğu!"})
+    except Exception as e:
+        return jsonify({"status": "error", "message": f"Sistem xətası: {str(e)}"})
+
+@app.route("/api/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return jsonify({"status": "ok"})
+
+
+# 2. VİDEO LENTİ VƏ ŞƏRH ROUTES
+@app.route("/api/videos", methods=["GET"])
+@login_required
+def get_videos():
+    q = request.args.get("q", "").strip()
+    uid = session["user_id"]
+    conn = get_db()
+    cur = conn.cursor()
+
+    sql = """
+        SELECT v.*, u.username, u.avatar,
+               COALESCE(vi.is_liked, FALSE) as user_liked,
+               COALESCE(vi.is_saved, FALSE) as user_saved,
+               EXISTS(SELECT 1 FROM follows WHERE follower_id = %s AND following_id = v.user_id) as is_following
+        FROM videos v
+        JOIN users u ON v.user_id = u.id
+        LEFT JOIN video_interactions vi ON vi.video_id = v.id AND vi.user_id = %s
+        WHERE u.is_banned = FALSE
+    """
+    params = [uid, uid]
+    if q:
+        sql += " AND (LOWER(v.title) LIKE LOWER(%s) OR LOWER(u.username) LIKE LOWER(%s))"
+        params.extend([f"%{q}%", f"%{q}%"])
+    sql += " ORDER BY v.created_at DESC"
+
+    cur.execute(sql, tuple(params))
+    videos = cur.fetchall()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok", "videos": videos})
+
+@app.route("/api/upload_video", methods=["POST"])
+@login_required
+def upload_video():
+    uid = session["user_id"]
+    data = request.json or {}
+    title = data.get("title", "").strip()
+    video_data = data.get("video_data", "")
+    allow_comments = bool(data.get("allow_comments", True))
+    allow_download = bool(data.get("allow_download", True))
+
+    if not title or not video_data:
+        return jsonify({"status": "error", "message": "Başlıq və video mütləqdir!"})
+
+    if not check_content_safety(title, uid):
+        session.clear()
+        return jsonify({"status": "banned", "message": "18+, təhqir, irqçilik və ya şantaj məzmunu aşkarlandı! Hesabınız həmişəlik bloklandı."})
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO videos (user_id, title, video_data, allow_comments, allow_download) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+        (uid, title, video_data, allow_comments, allow_download)
+    )
+    conn.commit()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok", "message": "Video uğurla paylaşıldı!"})
+
+@app.route("/api/video_action", methods=["POST"])
+@login_required
+def video_action():
+    uid = session["user_id"]
+    data = request.json or {}
+    vid = data.get("video_id")
+    action = data.get("action")
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    cur.execute("SELECT user_id, title FROM videos WHERE id = %s", (vid,))
+    video = cur.fetchone()
+    if not video:
+        cur.close()
+        conn.close()
+        return jsonify({"status": "error"})
+
+    cur.execute("SELECT username FROM users WHERE id = %s", (uid,))
+    me = cur.fetchone()["username"]
+
+    if action == "watch":
+        cur.execute("INSERT INTO watch_history (user_id, video_id) VALUES (%s, %s)", (uid, vid))
+
+    elif action == "like":
+        cur.execute("""
+            INSERT INTO video_interactions (user_id, video_id, is_liked) VALUES (%s, %s, TRUE)
+            ON CONFLICT (user_id, video_id) DO UPDATE SET is_liked = NOT video_interactions.is_liked
+            RETURNING is_liked
+        """, (uid, vid))
+        liked = cur.fetchone()["is_liked"]
+        diff = 1 if liked else -1
+        cur.execute("UPDATE videos SET likes_count = GREATEST(0, likes_count + %s) WHERE id = %s", (diff, vid))
+        if liked and video["user_id"] != uid:
+            cur.execute(
+                "INSERT INTO notifications (user_id, sender_name, message, target_type, target_id) VALUES (%s, %s, %s, 'video', %s)",
+                (video["user_id"], me, f"{me} sizin '{video['title']}' videonuzu bəyəndi ❤️", vid)
+            )
+
+    elif action == "save":
+        cur.execute("""
+            INSERT INTO video_interactions (user_id, video_id, is_saved) VALUES (%s, %s, TRUE)
+            ON CONFLICT (user_id, video_id) DO UPDATE SET is_saved = NOT video_interactions.is_saved
+        """, (uid, vid))
+
+    elif action == "comment":
+        text = data.get("text", "").strip()
+        if not check_content_safety(text, uid):
+            conn.commit()
+            session.clear()
+            return jsonify({"status": "banned", "message": "Qadağan olunmuş sözlər səbəbilə hesabınız bloklandı!"})
+        if text:
+            cur.execute("INSERT INTO comments (user_id, video_id, content) VALUES (%s, %s, %s)", (uid, vid, text))
+            if video["user_id"] != uid:
+                cur.execute(
+                    "INSERT INTO notifications (user_id, sender_name, message, target_type, target_id) VALUES (%s, %s, %s, 'video', %s)",
+                    (video["user_id"], me, f"{me} videonuza şərh yazdı: '{text}'", vid)
+                )
+
+    conn.commit()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok"})
+
+@app.route("/api/comments/<int:vid>", methods=["GET"])
+@login_required
+def get_comments(vid):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT c.*, u.username, u.avatar FROM comments c
+        JOIN users u ON c.user_id = u.id
+        WHERE c.video_id = %s ORDER BY c.created_at DESC
+    """, (vid,))
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok", "comments": rows})
+
+@app.route("/api/delete_comment/<int:cid>", methods=["POST"])
+@login_required
+def delete_comment(cid):
+    uid = session["user_id"]
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM comments WHERE id = %s AND user_id = %s", (cid, uid))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok"})
+
+
+# 3. OYUNLAR VƏ MAĞAZA ROUTES
+@app.route("/api/game_result", methods=["POST"])
+@login_required
+def game_result():
+    uid = session["user_id"]
+    win = (request.json or {}).get("win", False)
+    change = 3 if win else -1
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET won = GREATEST(0, won + %s) WHERE id = %s RETURNING won", (change, uid))
+    new_won = cur.fetchone()["won"]
+    conn.commit()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok", "won": new_won})
+
+@app.route("/api/buy_item", methods=["POST"])
+@login_required
+def buy_item():
+    uid = session["user_id"]
+    data = request.json or {}
+    item_name = data.get("name")
+    price = int(data.get("price", 0))
+
+    if price > 300 or price <= 0:
+        return jsonify({"status": "error", "message": "Yanlış qiymət!"})
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT won FROM users WHERE id = %s", (uid,))
+    current_won = cur.fetchone()["won"]
+
+    if current_won < price:
+        cur.close()
+        conn.close()
+        return jsonify({"status": "error", "message": "Kifayət qədər Won balansınız yoxdur!"})
+
+    cur.execute("UPDATE users SET won = won - %s WHERE id = %s RETURNING won", (price, uid))
+    new_won = cur.fetchone()["won"]
+    cur.execute("INSERT INTO user_inventory (user_id, item_name) VALUES (%s, %s)", (uid, item_name))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok", "won": new_won, "message": f"'{item_name}' uğurla alındı!"})
+
+
+# 4. CANLI YAYIM SİSTEMİ ROUTES
+@app.route("/api/lives", methods=["GET"])
+@login_required
+def get_lives():
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT l.*, u.username, u.avatar FROM live_streams l
+        JOIN users u ON l.host_id = u.id
+        WHERE l.is_active = TRUE ORDER BY l.created_at DESC
+    """)
+    lives = cur.fetchall()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok", "lives": lives})
+
+@app.route("/api/live_control", methods=["POST"])
+@login_required
+def live_control():
+    uid = session["user_id"]
+    data = request.json or {}
+    action = data.get("action")
+    conn = get_db()
+    cur = conn.cursor()
+
+    if action == "start":
+        title = data.get("title", "Orbita Canlı Yayım")
+        if not check_content_safety(title, uid):
+            conn.commit()
+            session.clear()
+            return jsonify({"status": "banned", "message": "Qadağan olunmuş başlıq! Hesabınız bloklandı."})
+        cur.execute("UPDATE live_streams SET is_active = FALSE WHERE host_id = %s", (uid,))
+        cur.execute("INSERT INTO live_streams (host_id, title) VALUES (%s, %s) RETURNING id", (uid, title))
+        lid = cur.fetchone()["id"]
+        conn.commit()
+        cur.close()
+        conn.close()
+        return jsonify({"status": "ok", "live_id": lid})
+
+    elif action == "toggle_pause":
+        lid = data.get("live_id")
+        cur.execute("UPDATE live_streams SET is_paused = NOT is_paused WHERE id = %s AND host_id = %s RETURNING is_paused", (lid, uid))
+        res = cur.fetchone()
+        conn.commit()
+        cur.close()
+        conn.close()
+        return jsonify({"status": "ok", "is_paused": res["is_paused"] if res else False})
+
+    elif action == "toggle_comments":
+        lid = data.get("live_id")
+        cur.execute("UPDATE live_streams SET comments_enabled = NOT comments_enabled WHERE id = %s AND host_id = %s RETURNING comments_enabled", (lid, uid))
+        res = cur.fetchone()
+        conn.commit()
+        cur.close()
+        conn.close()
+        return jsonify({"status": "ok", "comments_enabled": res["comments_enabled"] if res else True})
+
+    elif action == "end":
+        lid = data.get("live_id")
+        cur.execute("UPDATE live_streams SET is_active = FALSE WHERE id = %s AND host_id = %s", (lid, uid))
+        conn.commit()
+        cur.close()
+        conn.close()
+        return jsonify({"status": "ok"})
+
+    elif action == "like_tap":
+        lid = data.get("live_id")
+        cur.execute("UPDATE live_streams SET likes_count = likes_count + 1 WHERE id = %s RETURNING likes_count, host_id", (lid,))
+        row = cur.fetchone()
+        if row and row["likes_count"] % 100 == 0:
+            cur.execute("UPDATE users SET won = won + 10 WHERE id = %s", (row["host_id"],))
+        conn.commit()
+        cur.close()
+        conn.close()
+        return jsonify({"status": "ok", "likes_count": row["likes_count"] if row else 0})
+
+    elif action == "gift":
+        lid = data.get("live_id")
+        price = int(data.get("price", 0))
+        gift_name = data.get("gift_name", "Hədiyyə")
+        if price > 500 or price <= 0:
+            return jsonify({"status": "error", "message": "Hədiyyə maksimum 500 Won ola bilər!"})
+        cur.execute("SELECT won, username FROM users WHERE id = %s", (uid,))
+        sender = cur.fetchone()
+        if sender["won"] < price:
+            cur.close()
+            conn.close()
+            return jsonify({"status": "error", "message": "Balansınızda kifayət qədər Won yoxdur!"})
+        cur.execute("SELECT host_id FROM live_streams WHERE id = %s", (lid,))
+        host = cur.fetchone()
+        if host:
+            cur.execute("UPDATE users SET won = won - %s WHERE id = %s RETURNING won", (price, uid))
+            new_won = cur.fetchone()["won"]
+            cur.execute("UPDATE users SET won = won + %s WHERE id = %s", (price, host["host_id"]))
+            conn.commit()
+            cur.close()
+            conn.close()
+            return jsonify({"status": "ok", "won": new_won, "sender": sender["username"], "gift": gift_name})
+
+
+# 5. PROFİL VƏ DİGƏR FUNKSİYALAR ROUTES
+@app.route("/api/profile_data", methods=["GET"])
+@login_required
+def profile_data():
+    uid = session["user_id"]
+    conn = get_db()
+    cur = conn.cursor()
+
+    cur.execute("SELECT id, username, bio, avatar, won FROM users WHERE id = %s", (uid,))
+    user = cur.fetchone()
+
+    cur.execute("SELECT COUNT(*) as c FROM follows WHERE following_id = %s", (uid,))
+    followers = cur.fetchone()["c"]
+
+    cur.execute("SELECT COUNT(*) as c FROM follows WHERE follower_id = %s", (uid,))
+    following = cur.fetchone()["c"]
+
+    cur.execute("SELECT * FROM videos WHERE user_id = %s ORDER BY created_at DESC", (uid,))
+    my_videos = cur.fetchall()
+
+    cur.execute("""
+        SELECT v.*, u.username FROM videos v
+        JOIN video_interactions vi ON v.id = vi.video_id
+        JOIN users u ON v.user_id = u.id
+        WHERE vi.user_id = %s AND vi.is_liked = TRUE
+    """, (uid,))
+    liked_videos = cur.fetchall()
+
+    cur.execute("""
+        SELECT c.id, c.content, c.created_at, v.title as video_title FROM comments c
+        JOIN videos v ON c.video_id = v.id
+        WHERE c.user_id = %s ORDER BY c.created_at DESC
+    """, (uid,))
+    comment_history = cur.fetchall()
+
+    cur.execute("""
+        SELECT w.watched_at, v.title, u.username FROM watch_history w
+        JOIN videos v ON w.video_id = v.id
+        JOIN users u ON v.user_id = u.id
+        WHERE w.user_id = %s ORDER BY w.watched_at DESC LIMIT 50
+    """, (uid,))
+    watch_history = cur.fetchall()
+
+    cur.execute("SELECT item_name, purchased_at FROM user_inventory WHERE user_id = %s ORDER BY purchased_at DESC", (uid,))
+    inventory = cur.fetchall()
+
+    cur.close()
+    conn.close()
+    return jsonify({
+        "status": "ok", "user": user, "followers": followers, "following": following,
+        "my_videos": my_videos, "liked_videos": liked_videos,
+        "comment_history": comment_history, "watch_history": watch_history, "inventory": inventory
+    })
+
+@app.route("/api/update_profile", methods=["POST"])
+@login_required
+def update_profile():
+    uid = session["user_id"]
+    data = request.json or {}
+    username = data.get("username", "").strip()
+    bio = data.get("bio", "").strip()
+    avatar = data.get("avatar", "").strip()
+
+    if not check_content_safety(username + " " + bio, uid):
+        session.clear()
+        return jsonify({"status": "banned", "message": "Qadağan olunmuş məzmun! Hesabınız bloklandı."})
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("UPDATE users SET username = %s, bio = %s, avatar = %s WHERE id = %s", (username, bio, avatar, uid))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        cur.close()
+        conn.close()
+        return jsonify({"status": "error", "message": "Bu nik adı artıq tutulub!"})
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok"})
+
+@app.route("/api/follow", methods=["POST"])
+@login_required
+def follow():
+    uid = session["user_id"]
+    target_id = (request.json or {}).get("target_id")
+    if uid == target_id:
+        return jsonify({"status": "error"})
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM follows WHERE follower_id = %s AND following_id = %s", (uid, target_id))
+    if cur.fetchone():
+        cur.execute("DELETE FROM follows WHERE follower_id = %s AND following_id = %s", (uid, target_id))
+        following = False
+    else:
+        cur.execute("INSERT INTO follows (follower_id, following_id) VALUES (%s, %s)", (uid, target_id))
+        following = True
+        cur.execute("SELECT username FROM users WHERE id = %s", (uid,))
+        me = cur.fetchone()["username"]
+        cur.execute("INSERT INTO notifications (user_id, sender_name, message, target_type, target_id) VALUES (%s, %s, %s, 'user', %s)",
+                    (target_id, me, f"{me} sizi izləməyə başladı 👤", uid))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok", "following": following})
+
+@app.route("/api/notifications", methods=["GET"])
+@login_required
+def get_notifications():
+    uid = session["user_id"]
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM notifications WHERE user_id = %s ORDER BY created_at DESC LIMIT 40", (uid,))
+    notifs = cur.fetchall()
+    cur.execute("""
+        SELECT dm.*, u.username as sender_name FROM direct_messages dm
+        JOIN users u ON dm.sender_id = u.id
+        WHERE dm.receiver_id = %s ORDER BY dm.created_at DESC LIMIT 30
+    """, (uid,))
+    dms = cur.fetchall()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok", "notifications": notifs, "messages": dms})
+
+@app.route("/api/send_dm", methods=["POST"])
+@login_required
+def send_dm():
+    uid = session["user_id"]
+    data = request.json or {}
+    receiver_name = data.get("receiver_name", "").strip()
+    text = data.get("message", "").strip()
+
+    if not check_content_safety(text, uid):
+        session.clear()
+        return jsonify({"status": "banned", "message": "Qadağan olunmuş mesaj! Hesabınız bloklandı."})
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(%s)", (receiver_name,))
+    rec = cur.fetchone()
+    if not rec:
+        cur.close()
+        conn.close()
+        return jsonify({"status": "error", "message": "İstifadəçi tapılmadı!"})
+
+    cur.execute("SELECT username FROM users WHERE id = %s", (uid,))
+    me = cur.fetchone()["username"]
+    cur.execute("INSERT INTO direct_messages (sender_id, receiver_id, message) VALUES (%s, %s, %s)", (uid, rec["id"], text))
+    cur.execute("INSERT INTO notifications (user_id, sender_name, message, target_type, target_id) VALUES (%s, %s, %s, 'dm', %s)",
+                (rec["id"], me, f"{me} sizə şəxsi mesaj göndərdi: '{text}'", uid))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return jsonify({"status": "ok", "message": "Mesaj göndərildi!"})
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
