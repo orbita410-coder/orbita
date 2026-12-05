@@ -1634,16 +1634,23 @@ def oyun_oyna(slug):
 
 @app.route('/api/oyun/netice', methods=['POST'])
 def api_oyun_netice():
-    if 'user' not in session:
+    if 'user_id' not in session and 'user' not in session:
         return jsonify({'success': False, 'error': 'Giriş edilməyib'}), 401
 
-    current_user = session['user']
+    uid = session.get('user_id')
     data = request.get_json(silent=True) or {}
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT points FROM users WHERE nickname = %s", (current_user,))
-    row = cursor.fetchone()
+    conn = get_db()
+    cur = conn.cursor()
+    
+    # Köhnə bazada istifadəçinin xallarını 'won' sütunundan oxuyuruq
+    if uid:
+        cur.execute("SELECT won FROM users WHERE id = %s", (uid,))
+    else:
+        current_user = session.get('user')
+        cur.execute("SELECT won FROM users WHERE nickname = %s", (current_user,))
+        
+    row = cur.fetchone()
     current_points = (row[0] if row and row[0] is not None else 0)
 
     if 'delta' in data:
@@ -1656,9 +1663,15 @@ def api_oyun_netice():
         else:
             new_points = max(0, current_points - 1)
 
-    cursor.execute("UPDATE users SET points = %s WHERE nickname = %s", (new_points, current_user))
+    # Yenilənmiş balı birbaşa 'won' sütununa yazırıq
+    if uid:
+        cur.execute("UPDATE users SET won = %s WHERE id = %s", (new_points, uid))
+    else:
+        current_user = session.get('user')
+        cur.execute("UPDATE users SET won = %s WHERE nickname = %s", (new_points, current_user))
+        
     conn.commit()
-    cursor.close()
+    cur.close()
     conn.close()
 
     return jsonify({'success': True, 'new_points': new_points})
